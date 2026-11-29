@@ -41,4 +41,13 @@ check "non-push command passes" 0 "$(gate "$T/main" "git status")"
 edit "$T/main" "$T/main/.claude/mission/log.md"
 check "mission-state edit does not dirty" dirty "$(cat "$T/main/.claude/mission/validation-stamp")"
 
+# A `~` target is the user's home, as the shell reads it, not a cwd subdir.
+mkdir -p "$T/home"
+git init -q "$T/home/other"
+check "cd ~/<repo without mission> && git push passes despite dirty cwd stamp" 0 "$(HOME="$T/home" gate "$T/main" "cd ~/other && git push")"
+check "git -C ~/<repo without mission> push passes despite dirty cwd stamp" 0 "$(HOME="$T/home" gate "$T/main" "git -C ~/other push")"
+mkdir -p "$T/home/other/.claude/mission" && echo dirty > "$T/home/other/.claude/mission/validation-stamp"
+echo clean > "$T/main/.claude/mission/validation-stamp"
+check "cd ~/<repo> && git push blocks on that repo's dirty stamp" 2 "$(HOME="$T/home" gate "$T/main" "cd ~/other && git push")"
+
 exit $fail

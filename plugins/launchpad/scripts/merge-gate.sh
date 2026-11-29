@@ -13,6 +13,7 @@ echo "$CMD" | grep -q 'LAUNCHPAD_SKIP_GATE=1' && exit 0
 # The mission is the checkout the command targets (`cd <dir>` or `git -C <dir>`),
 # else cwd's — a worktree has its own mission state.
 TARGET=$(echo "$CMD" | grep -oE '(^|[;&|] *)cd [^ ;&|]+|git -C [^ ]+' | head -1 | awk '{print $NF}')
+case "$TARGET" in "~") TARGET="$HOME" ;; "~/"*) TARGET="$HOME/${TARGET#\~/}" ;; esac
 case "$TARGET" in ""|/*) ;; *) TARGET="$CWD/$TARGET" ;; esac
 ROOT=$(git -C "${TARGET:-$CWD}" rev-parse --show-toplevel 2>/dev/null || echo "$CWD")
 MISSION="$ROOT/.claude/mission"
