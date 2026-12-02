@@ -1,6 +1,6 @@
 {
   "name": "launchpad",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Dev lifecycle — /stage worktree, /mission-plan spec, /launch implementation, /orbit validate+review+PR, /land merge+cleanup; Iron-Law flight rules and a dirty/clean validation stamp enforced by hooks.",
   "author": {
     "name": "Alex Carberry"
