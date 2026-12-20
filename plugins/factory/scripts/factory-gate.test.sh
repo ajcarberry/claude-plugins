@@ -378,6 +378,54 @@ printf 'Base: %s\n' "$BASE_SHA" > "$REPO3/.factory/inspect-prompt.md"
 bash "$GATE" repin-inspect --root "$REPO3" >/dev/null 2>&1
 check "repin-inspect fails without a Pinned HEAD line" "1" "$?"
 
+# 15. Budget rule: stop only when a cycle beyond the budget would be needed (#9)
+REPO4="$T/budget rules"
+git init -q -b main "$REPO4"
+git -C "$REPO4" config user.email "test@example.com"
+git -C "$REPO4" config user.name "Test"
+echo "1" > "$REPO4/x.txt"
+git -C "$REPO4" add x.txt && git -C "$REPO4" commit -q -m "init"
+git -C "$REPO4" checkout -q -b feat/budget
+bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
+check "init creates empty log.md (#19)" "yes" "$([ -f "$REPO4/.factory/log.md" ] && [ ! -s "$REPO4/.factory/log.md" ] && echo yes || echo no)"
+echo "kept" > "$REPO4/.factory/log.md"
+bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
+check "re-init keeps existing log.md" "kept" "$(cat "$REPO4/.factory/log.md")"
+bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
+bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
+check "second cycle ended clean keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
+check "a third review cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
+bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
+bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
+check "second CI cycle keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
+check "a third CI cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
+for _ in 1 2 3 4 5 6; do bash "$GATE" advance --root "$REPO4" --bump push_count >/dev/null; done
+check "sixth recorded push keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+
+# 16. no-auto-ship mode reports auto_ship_allowed false (#14)
+check "no-auto-ship status reports auto_ship_allowed false" "false" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.auto_ship_allowed')"
+bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 >/dev/null
+check "full mode status reports auto_ship_allowed true" "true" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.auto_ship_allowed')"
+
+# 17. One-line confirmations and terminal state (#19)
+check_contains "stamp-begin prints confirmation" "stamp-begin:" "$(bash "$GATE" stamp-begin --root "$REPO4" 2>/dev/null)"
+check_contains "stamp-clean prints confirmation" "stamp-clean:" "$(bash "$GATE" stamp-clean --root "$REPO4" 2>/dev/null)"
+check_contains "record-review prints confirmation" "record-review:" \
+  "$(bash "$GATE" record-review --root "$REPO4" --target impl --provider codex --verdict clean --blockers 0)"
+bash "$GATE" advance --root "$REPO4" --step pack >/dev/null
+bash "$GATE" advance --root "$REPO4" --step done >/dev/null
+check "advance --step done completes the last step" "yes" \
+  "$(jq -r '.completed_steps | index("pack") != null | if . then "yes" else "no" end' "$REPO4/.factory/state.json")"
+check "finished work order shows current_step done in status" "done" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.state.current_step')"
+check "finished work order next_step is done" "done" "$(bash "$GATE" next --root "$REPO4" | jq -r '.next_step')"
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]

@@ -30,6 +30,6 @@ Rules:
 
 Pause for the user only when:
 1. A genuine product/business ambiguity has no answer in the codebase or specs.
-2. A circuit breaker trips (3 failed fix attempts on the same root cause, 2 rework/CI cycles, push budget exceeded, or unresolved multi-provider deadlock).
+2. A circuit breaker trips (3 failed fix attempts on the same root cause, a 3rd rework or CI cycle would be needed (budget is 2 each), push budget exceeded, or unresolved multi-provider deadlock).
 3. Target repository is a third-party upstream fork not owned by the user/org.
 4. Merging a `stakes: high` PR (always requires human confirmation).
