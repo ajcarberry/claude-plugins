@@ -1,23 +1,26 @@
 #!/bin/bash
-# Install the global CLAUDE.md to ~/.claude/CLAUDE.md.
-# Backs up any existing file first. Safe to re-run.
+# Symlink global/AGENTS.md to Claude Code, Antigravity, and Codex global rule locations.
+# Backs up any existing non-symlink file before linking. Safe to re-run.
 set -euo pipefail
 
-SRC="$(cd "$(dirname "$0")" && pwd)/CLAUDE.md"
-DEST_DIR="$HOME/.claude"
-DEST="$DEST_DIR/CLAUDE.md"
+SRC="$(cd "$(dirname "$0")" && pwd)/AGENTS.md"
 
-mkdir -p "$DEST_DIR"
-
-if [ -f "$DEST" ]; then
-  if cmp -s "$SRC" "$DEST"; then
-    echo "Already up to date: $DEST"
-    exit 0
+link_target() {
+  local dest="$1"
+  mkdir -p "$(dirname "$dest")"
+  if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$SRC" ]; then
+    echo "Up to date: $dest -> $SRC"
+    return 0
   fi
-  BACKUP="$DEST.backup.$(date +%Y%m%d%H%M%S)"
-  cp "$DEST" "$BACKUP"
-  echo "Backed up existing file to $BACKUP"
-fi
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
+    local backup="${dest}.backup.$(date +%Y%m%d%H%M%S)"
+    mv "$dest" "$backup"
+    echo "Backed up existing file to $backup"
+  fi
+  ln -s "$SRC" "$dest"
+  echo "Linked $dest -> $SRC"
+}
 
-cp "$SRC" "$DEST"
-echo "Installed $SRC -> $DEST"
+link_target "$HOME/.claude/CLAUDE.md"
+link_target "$HOME/.gemini/config/AGENTS.md"
+link_target "$HOME/.codex/AGENTS.md"

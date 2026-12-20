@@ -1,32 +1,14 @@
 {
-  "name": "personal-cc-plugins",
-  "description": "Development and product workflow plugins for Claude Code — dev lifecycle (launchpad), product lifecycle (tpm), documentation (docs), and commit quality (commit)",
+  "name": "factory",
+  "description": "Cross-harness Software Factory plugin for Claude Code, Codex, Antigravity, and Orca — autonomous work orders, Poka-Yoke tree-hash gates, multi-provider QA panels, and 5S codebase upkeep.",
   "owner": {
     "name": "Alex Carberry"
   },
   "plugins": [
     {
-      "name": "launchpad",
-      "description": "Dev lifecycle — /stage, /mission-plan, /launch, /orbit, /land; Iron-Law flight rules and hook-enforced validation stamp",
-      "source": "./plugins/launchpad",
-      "category": "productivity"
-    },
-    {
-      "name": "tpm",
-      "description": "Product lifecycle — /feedback, /triage, /roadmap, /spec, /comms for TPMs and OSS maintainers",
-      "source": "./plugins/tpm",
-      "category": "productivity"
-    },
-    {
-      "name": "docs",
-      "description": "Documentation management — /docs plus the writing-docs skill with project style override",
-      "source": "./plugins/docs",
-      "category": "productivity"
-    },
-    {
-      "name": "commit",
-      "description": "Commit quality — intelligent staging and project-convention messages; never pushes unasked",
-      "source": "./plugins/commit",
+      "name": "factory",
+      "description": "Software Factory — /factory end-to-end work orders, /blueprint, /validate, /inspect, /commit, /ship, /kaizen, /upkeep, plus Poka-Yoke validation gates.",
+      "source": "./plugins/factory",
       "category": "productivity"
     }
   ]
