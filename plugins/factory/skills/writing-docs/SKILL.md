@@ -14,8 +14,9 @@ The project's own style supersedes defaults here. Check in order:
 
 1. Project skill named `writing-docs` (`.agents/skills/writing-docs/` or `.claude/skills/writing-docs/`)
 2. `docs/STYLE.md` in the repository root
+3. Documentation rules in `AGENTS.md` / `CLAUDE.md` (root and the directories you edit), including files they import (`@path`) or link to for documentation, docs, or style (e.g. `docs/guides/maintaining-documentation.md`) — open those files and read them
 
-If either exists, **defer to it entirely** for style and formatting — use this skill only for Diátaxis type selection below.
+If any exists, **defer to it entirely** for style and formatting — use this skill only for Diátaxis type selection below.
 
 ## Pick One Type (Diátaxis)
 

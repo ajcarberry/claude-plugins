@@ -36,8 +36,8 @@ One self-contained plugin (`plugins/factory/`) with **8 Active entrypoint skills
 | `/ship` | Active | Standalone PR merge, traveler archive & `.factory/` closeout |
 | `/kaizen` | Active | Post-ship 5-Whys harness hardening (sensors first, `AGENTS.md` second) |
 | `/upkeep` | Active | Diagnostic maintenance router (`5s`, `calibrate`, `deps`, `docs`) |
-| `commit-conventions` | Shared Passive | Atomicity & message-style standard |
-| `writing-docs` | Shared Passive | Diátaxis types, style guide & `docs/STYLE.md` override |
+| `commit-conventions` | Shared Passive | Atomicity, commit message & PR standard, nit policy and shell rules |
+| `writing-docs` | Shared Passive | Diátaxis types, style guide & project override (`docs/STYLE.md` or linked from `AGENTS.md`) |
 
 ## Installation
 
@@ -80,9 +80,13 @@ Configure defaults globally at `~/.agents/factory.json` or narrow per repository
   "auto_ship_max_stakes": "standard",
   "multi_provider": false,
   "providers": ["claude", "codex", "antigravity"],
-  "allowed_repos": []
+  "allowed_repos": [],
+  "nit_policy": "carry",
+  "shell_rules": []
 }
 ```
+
+`nit_policy` (`"carry"` lists `Nit:` items in the PR body; `"fix-or-drop"` fixes or drops them) and `shell_rules` (extra rules such as "no heredocs at all") can also be stated in your own or the project's `AGENTS.md` / `CLAUDE.md`; the stricter rule wins. Skills also follow links from `AGENTS.md` / `CLAUDE.md` to find a project's documentation and commit rules.
 
 ## Running a Work Order from Another Agent
 
