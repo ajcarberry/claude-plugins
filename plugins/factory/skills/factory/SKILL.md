@@ -28,7 +28,7 @@ If invoked with no arguments or `help`, print the station map below and stop.
 
 Resolve the plugin gate script path once relative to this loaded `SKILL.md` (`<plugin-root>/scripts/factory-gate.sh`, quoted for spaces) and keep the target project repository as `--root <repo>`. Load **only one procedure at a time**:
 
-1. Run `"<gate>" status --root "<repo>" --json` and `"<gate>" next --root "<repo>"`. Honour the nit policy and shell rules from `config` and the instruction files in every step (see `commit-conventions`, Project Overrides).
+1. Run `"<gate>" status --root "<repo>" --json` and `"<gate>" next --root "<repo>"`. Honour the nit policy and shell rules from both factory config files and the instruction files in every step (see `commit-conventions`, Project Overrides).
 2. Determine the active step:
    - No active work order → start at `order` (passing `--mode plan-only`, `local-only`, or `no-auto-ship` if requested).
    - Active work order resuming → resume `current_step` if unfinished, else `next_step`. Stop when `next_step` is `done`.

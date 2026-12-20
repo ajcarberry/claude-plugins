@@ -36,4 +36,4 @@ Optional global (`~/.agents/factory.json`) and repo-local (`<repo>/.agents/facto
 
 Repo-local config can narrow permissions (e.g., `"auto_ship": false`, `"multi_provider": false`). `stakes: high` always requires human merge confirmation regardless of `auto_ship`.
 
-`nit_policy` (`"carry"` or `"fix-or-drop"`) and `shell_rules` (extra shell rules, which only add to the factory hard rules) are optional; owner and project instruction files can state the same, and the stricter rule wins. See the `commit-conventions` skill, Project Overrides.
+`nit_policy` (`"carry"` or `"fix-or-drop"`) and `shell_rules` (extra shell rules, which only add to the factory hard rules) are optional; owner and project instruction files can state the same. Unlike the keys above, the stricter of the global and repo values wins, so read both files rather than the merged `config`. See the `commit-conventions` skill, Project Overrides.

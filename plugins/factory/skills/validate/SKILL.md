@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Validate — Standalone QA Bench
 
 Run validation on the current checkout and stop with a clear pass/fail report.
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 **Standalone boundary:** Even if an active `.factory/state.json` exists, running `/validate` directly runs *only* validation — never chain into inspect, pack, or ship.
 
 ## Workflow

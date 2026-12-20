@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Inspect — Standalone Implementation QA
 
 Run an independent review against the base branch on the current pinned commit and stop with the verdict.
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 **Standalone boundary:** Even if an active `.factory/state.json` exists, running `/inspect` directly runs *only* inspection — never chain into pack or ship.
 
 ## Workflow

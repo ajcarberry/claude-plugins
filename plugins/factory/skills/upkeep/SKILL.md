@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Upkeep — Diagnostic Plant Maintenance Router
 
 Fight codebase and harness entropy across all four maintenance surfaces.
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 
 ## Mode Selection
 

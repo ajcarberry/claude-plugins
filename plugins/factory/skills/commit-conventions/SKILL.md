@@ -34,7 +34,7 @@ The repository's own convention wins. Determine it in order:
 
 ## Project Overrides (Nit Policy & Shell Rules)
 
-Read these from the owner's and project's instruction files (`AGENTS.md`, `CLAUDE.md`, and the files they link to) and from `nit_policy` / `shell_rules` in `.agents/factory.json` (global, then repo; shown under `config` in `factory-gate.sh status --json`). When sources disagree, the stricter rule wins.
+Read these from the owner's and project's instruction files (`AGENTS.md`, `CLAUDE.md`, and the files they link to) and from `nit_policy` / `shell_rules` in both `~/.agents/factory.json` and `<repo>/.agents/factory.json` (read each file: `config` in `factory-gate.sh status --json` shows only the merged value, where the repo replaces the global one). When sources disagree, the stricter rule wins and `shell_rules` from all sources add up.
 
 - **Nit policy:** `"carry"` (default) lists `Nit:` items in the PR body; `"fix-or-drop"` fixes each nit before the PR or drops it, and leaves no nits or to-dos in the PR body.
 - **Shell rules:** each `shell_rules` entry (or instruction-file rule about shell use, such as "no heredocs at all; write files with the file tool") is followed in every command you run. They only add to the hard rules below; they never relax them.

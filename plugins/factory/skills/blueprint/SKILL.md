@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Blueprint — Standalone Upstream Design
 
 Run the factory's upstream design sequence without entering fabrication. Output is a reviewed blueprint in `specs/<slug>.md` (plus an ADR in `docs/decisions/` when an architectural fork is resolved).
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 
 ## Workflow
 
