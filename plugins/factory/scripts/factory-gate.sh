@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|record-review|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|record-review|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -521,6 +521,32 @@ cmd_record_review() {
   mv "$tmp" "$state_file"
 }
 
+cmd_repin_inspect() {
+  local root_arg="$PWD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  local root prompt head tmp
+  root=$(resolve_root "$root_arg")
+  prompt="$root/.factory/inspect-prompt.md"
+  if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ]; then
+    echo "repin-inspect: working tree is not clean — commit the fix before re-pinning." >&2
+    exit 1
+  fi
+  if ! grep -q '^Pinned HEAD: ' "$prompt" 2>/dev/null; then
+    echo "repin-inspect: no 'Pinned HEAD: <sha>' line in .factory/inspect-prompt.md." >&2
+    exit 1
+  fi
+  head=$(git -C "$root" rev-parse HEAD)
+  tmp="$prompt.tmp.$$"
+  sed "s/^Pinned HEAD: .*/Pinned HEAD: $head/" "$prompt" > "$tmp"
+  mv "$tmp" "$prompt"
+  echo "$head"
+}
+
 parse_cmd_actions() {
   local cwd="$1" cmd="$2"
   python3 -c '
@@ -829,6 +855,7 @@ case "$SUBCMD" in
   stamp-clean) cmd_stamp_clean "$@" ;;
   stamp-fail) cmd_stamp_fail "$@" ;;
   record-review) cmd_record_review "$@" ;;
+  repin-inspect) cmd_repin_inspect "$@" ;;
   check-cmd) cmd_check_cmd "$@" ;;
   session-start) cmd_session_start "$@" ;;
   archive) cmd_archive "$@" ;;

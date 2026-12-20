@@ -357,6 +357,27 @@ check "AGY SessionStart suppressed for real Orca preamble" "{}" "$agy_real_worke
 claude_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hook_event_name:"SessionStart",prompt:"Your task ID is task_abc. FACTORY_SUPPRESS_SESSION_START: 1"}' | bash "$CLAUDE_HOOK")
 check "Claude SessionStart suppressed for real Orca preamble" "" "$claude_real_worker"
 
+# 14i. repin-inspect rewrites only the Pinned HEAD line to the current HEAD
+OLD_SHA=$(git -C "$REPO3" rev-parse HEAD)
+BASE_SHA=$(git -C "$REPO3" rev-parse main)
+printf 'Read-only review worker\nPinned HEAD: %s\nBase: %s\nNote: Pinned HEAD: %s stays\n' \
+  "$OLD_SHA" "$BASE_SHA" "$OLD_SHA" > "$REPO3/.factory/inspect-prompt.md"
+echo "fix" >> "$REPO3/x.txt"
+git -C "$REPO3" commit -qam "fix after review"
+NEW_SHA=$(git -C "$REPO3" rev-parse HEAD)
+bash "$GATE" repin-inspect --root "$REPO3" >/dev/null
+check "repin-inspect exits 0" "0" "$?"
+check "repin-inspect pins current HEAD" "Pinned HEAD: $NEW_SHA" "$(sed -n 2p "$REPO3/.factory/inspect-prompt.md")"
+check "repin-inspect leaves Base line untouched" "Base: $BASE_SHA" "$(sed -n 3p "$REPO3/.factory/inspect-prompt.md")"
+check "repin-inspect only rewrites the line-leading pin" "Note: Pinned HEAD: $OLD_SHA stays" "$(sed -n 4p "$REPO3/.factory/inspect-prompt.md")"
+echo "dirty" >> "$REPO3/x.txt"
+bash "$GATE" repin-inspect --root "$REPO3" >/dev/null 2>&1
+check "repin-inspect refuses a dirty tree" "1" "$?"
+git -C "$REPO3" checkout -q -- x.txt
+printf 'Base: %s\n' "$BASE_SHA" > "$REPO3/.factory/inspect-prompt.md"
+bash "$GATE" repin-inspect --root "$REPO3" >/dev/null 2>&1
+check "repin-inspect fails without a Pinned HEAD line" "1" "$?"
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]
