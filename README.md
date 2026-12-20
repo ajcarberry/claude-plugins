@@ -84,6 +84,15 @@ Configure defaults globally at `~/.agents/factory.json` or narrow per repository
 }
 ```
 
+## Running a Work Order from Another Agent
+
+The eight station skills set `disable-model-invocation: true` (Claude Code) and `allow_implicit_invocation: false` (Codex), so an agent never starts a work order on its own. To have a delegated agent run one, name the command in the prompt you give it:
+
+* **Claude Code, top-level session** (an Orca worker, `claude -p`): put `/factory:factory <task>` anywhere in the prompt, as its own word. Claude Code then lets the agent start the skill. A prompt that only says "use the factory plugin" does not.
+* **Codex:** mention the skill explicitly with `$` (pick `factory` from `/skills`).
+* **Antigravity:** does not honour either flag; name the skill (`/factory <task>`) so the agent uses it.
+* **Claude Code subagents:** Claude Code refuses these skills inside a subagent, even when named. Run the work order in the delegating session or a top-level worker. If you explicitly want a subagent to run one, tell it to take `installPath` for `factory@factory` from `claude plugin list --json` and follow the End-to-End Execution Loop in `<installPath>/skills/factory/SKILL.md`.
+
 ## Migrating from v1 (`launchpad`, `tpm`, `docs`, `commit`)
 
 The previous four-plugin layout (`personal-cc-plugins`) has been consolidated into the single `factory` plugin (retiring product/OSS `tpm` commands `feedback`, `triage`, `roadmap`, and `comms`). Before enabling `factory`:
