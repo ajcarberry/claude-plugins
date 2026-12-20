@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|record-review|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|record-review|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -32,6 +32,17 @@ iso_now() {
 resolve_root() {
   local dir="$1"
   git -C "$dir" rev-parse --show-toplevel 2>/dev/null || echo "$dir"
+}
+
+current_branch_of() {
+  local root="$1"
+  local b
+  b=$(git -C "$root" branch --show-current 2>/dev/null || true)
+  if [ -n "$b" ]; then
+    printf '%s' "$b"
+  else
+    printf 'DETACHED'
+  fi
 }
 
 ensure_exclude() {
@@ -70,11 +81,30 @@ load_config_json() {
   printf '%s' "$merged"
 }
 
-route_for_tier() {
-  case "$1" in
-    1|2) echo '["order","test-first","build","validate","inspect","pack","ship"]' ;;
-    3|4) echo '["order","spike","decision","blueprint","redline","test-first","build","validate","inspect","pack","ship"]' ;;
-    *) echo '["order","test-first","build","validate","inspect","pack","ship"]' ;;
+route_for_tier_and_mode() {
+  local tier="$1" mode="${2:-full}"
+  local base_route
+  case "$tier" in
+    1|2) base_route='["order","test-first","build","validate","inspect","pack","ship"]' ;;
+    3|4) base_route='["order","spike","decision","blueprint","redline","test-first","build","validate","inspect","pack","ship"]' ;;
+    *) base_route='["order","test-first","build","validate","inspect","pack","ship"]' ;;
+  esac
+  case "$mode" in
+    plan-only)
+      case "$tier" in
+        1|2) echo '["order"]' ;;
+        *) echo '["order","spike","decision","blueprint","redline"]' ;;
+      esac
+      ;;
+    local-only)
+      printf '%s' "$base_route" | jq -c 'map(select(. != "pack" and . != "ship"))'
+      ;;
+    no-auto-ship)
+      printf '%s' "$base_route" | jq -c 'map(select(. != "ship"))'
+      ;;
+    *)
+      printf '%s\n' "$base_route"
+      ;;
   esac
 }
 
@@ -105,16 +135,29 @@ check_stamp_fresh() {
   local cur_tree cur_head cur_branch
   cur_tree=$(git -C "$root" rev-parse 'HEAD^{tree}' 2>/dev/null) || return 1
   cur_head=$(git -C "$root" rev-parse HEAD 2>/dev/null) || return 1
-  cur_branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  cur_branch=$(current_branch_of "$root")
   local line status s_tree s_head s_branch _ts
   line=$(head -n 1 "$stamp_file")
   read -r status s_tree s_head s_branch _ts <<< "$line"
   [ "$status" = "clean" ] && [ "$s_tree" = "$cur_tree" ] && [ "$s_head" = "$cur_head" ] && [ "$s_branch" = "$cur_branch" ]
 }
 
+can_auto_ship() {
+  local stakes="$1" cfg_json="$2"
+  local auto_ship max_stakes s_rank m_rank
+  auto_ship=$(printf '%s' "$cfg_json" | jq -r 'if has("auto_ship") then (.auto_ship | tostring) else "true" end')
+  [ "$auto_ship" = "true" ] || return 1
+  # High stakes NEVER auto-ships
+  [ "$stakes" != "high" ] || return 1
+  max_stakes=$(printf '%s' "$cfg_json" | jq -r 'if has("auto_ship_max_stakes") and (.auto_ship_max_stakes | type) == "string" then .auto_ship_max_stakes else "standard" end')
+  s_rank=$(stakes_rank "$stakes")
+  m_rank=$(stakes_rank "$max_stakes")
+  [ "$s_rank" -gt 0 ] && [ "$m_rank" -gt 0 ] && [ "$s_rank" -le "$m_rank" ]
+}
+
 cmd_init() {
   require_jq
-  local root_arg="$PWD" task="" stakes="standard" tier="2" base=""
+  local root_arg="$PWD" task="" stakes="standard" tier="2" base="" mode="full"
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
@@ -122,6 +165,7 @@ cmd_init() {
       --stakes) stakes="$2"; shift 2 ;;
       --tier) tier="$2"; shift 2 ;;
       --base) base="$2"; shift 2 ;;
+      --mode) mode="$2"; shift 2 ;;
       *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
   done
@@ -135,10 +179,11 @@ cmd_init() {
   ensure_exclude "$root"
   mkdir -p "$root/.factory"
 
-  local branch now route
-  branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  local branch now route order_id
+  branch=$(current_branch_of "$root")
   [ -n "$base" ] || base=$(default_branch_for "$root")
   now=$(iso_now)
+  order_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
   local state_file="$root/.factory/state.json"
   if [ -f "$state_file" ]; then
@@ -153,20 +198,24 @@ cmd_init() {
   if [ "$stakes" = "high" ] && [ "$tier" -lt 4 ]; then
     tier="4"
   fi
-  route=$(route_for_tier "$tier")
+  route=$(route_for_tier_and_mode "$tier" "$mode")
 
   local tmp="$state_file.tmp.$$"
   jq -n \
+    --arg id "$order_id" \
     --arg task "$task" \
     --arg stakes "$stakes" \
     --arg branch "$branch" \
     --arg base "$base" \
+    --arg mode "$mode" \
     --arg now "$now" \
     --argjson tier "$tier" \
     --argjson route "$route" \
     '{
       version: 1,
+      id: $id,
       task: $task,
+      mode: $mode,
       tier: $tier,
       stakes: $stakes,
       stakes_floor: $stakes,
@@ -202,7 +251,7 @@ cmd_set_stakes() {
   local new_rank
   new_rank=$(stakes_rank "$stakes")
   [ "$new_rank" -gt 0 ] || { echo "Invalid stakes: $stakes" >&2; exit 2; }
-  local root state_file cur_floor cur_rank now
+  local root state_file cur_floor cur_rank cur_tier cur_mode new_tier new_route now
   root=$(resolve_root "$root_arg")
   state_file="$root/.factory/state.json"
   [ -f "$state_file" ] || { echo "No active work order at $state_file" >&2; exit 1; }
@@ -212,10 +261,17 @@ cmd_set_stakes() {
     echo "Cannot downgrade stakes floor from $cur_floor to $stakes" >&2
     exit 1
   fi
+  cur_tier=$(jq -r '.tier // 2' "$state_file")
+  cur_mode=$(jq -r '.mode // "full"' "$state_file")
+  new_tier="$cur_tier"
+  if [ "$stakes" = "high" ] && [ "$new_tier" -lt 4 ]; then
+    new_tier="4"
+  fi
+  new_route=$(route_for_tier_and_mode "$new_tier" "$cur_mode")
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
-  jq --arg s "$stakes" --arg now "$now" \
-    '.stakes = $s | .stakes_floor = $s | .tier = (if $s == "high" then 4 else .tier end) | .updated_at = $now' \
+  jq --arg s "$stakes" --arg now "$now" --argjson tier "$new_tier" --argjson route "$new_route" \
+    '.stakes = $s | .stakes_floor = $s | .tier = $tier | .route = $route | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
   cat "$state_file"
@@ -239,7 +295,7 @@ cmd_advance() {
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
   jq --arg step "$step" --arg bump "$bump" --arg now "$now" '
-    (if $step != "" then
+    (if $step != "" and $step != .current_step then
       .completed_steps = ((.completed_steps + [.current_step]) | unique) |
       .current_step = $step
     else . end) |
@@ -266,16 +322,21 @@ cmd_next() {
   root=$(resolve_root "$root_arg")
   state_file="$root/.factory/state.json"
   if [ ! -f "$state_file" ]; then
-    jq -n '{has_work_order:false,next_step:"order",procedure:"procedures/01-order.md"}'
+    jq -n '{has_work_order:false,current_step:null,next_step:"order",procedure:"procedures/01-order.md"}'
     exit 0
   fi
   jq '
+    .current_step as $cur |
     .route as $r |
-    (.route | index(.current_step)) as $idx |
-    (if $idx != null and ($idx + 1) < ($r | length) then $r[$idx + 1] else "done" end) as $nxt |
+    ($r | index($cur)) as $idx |
+    (if $cur == "done" then "done"
+     elif $idx != null and ($idx + 1) < ($r | length) then $r[$idx + 1]
+     elif $idx != null then "done"
+     else ($r[0] // "done") end) as $nxt |
     {
       has_work_order: true,
-      current_step: .current_step,
+      mode: (.mode // "full"),
+      current_step: $cur,
       next_step: $nxt,
       tier: .tier,
       stakes: .stakes,
@@ -299,7 +360,7 @@ cmd_status() {
   done
   local root branch def_branch dirty head_sha tree_sha state_file has_order="false" stamp_fresh="false"
   root=$(resolve_root "$root_arg")
-  branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  branch=$(current_branch_of "$root")
   def_branch=$(default_branch_for "$root")
   dirty=$(git -C "$root" status --porcelain 2>/dev/null || true)
   head_sha=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
@@ -315,8 +376,12 @@ cmd_status() {
     pr_json=$(cd "$root" && gh pr view --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable 2>/dev/null || echo "null")
   fi
 
-  local state_json='null'
-  [ -f "$state_file" ] && state_json=$(cat "$state_file")
+  local state_json='null' stakes="standard" auto_ship_allowed="false"
+  if [ -f "$state_file" ]; then
+    state_json=$(cat "$state_file")
+    stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
+  fi
+  if can_auto_ship "$stakes" "$cfg"; then auto_ship_allowed="true"; fi
 
   jq -n \
     --arg root "$root" \
@@ -327,6 +392,7 @@ cmd_status() {
     --arg tree "$tree_sha" \
     --argjson has_work_order "$has_order" \
     --argjson stamp_fresh "$stamp_fresh" \
+    --argjson auto_ship_allowed "$auto_ship_allowed" \
     --arg gh_user "$gh_user" \
     --argjson pr "$pr_json" \
     --argjson state "$state_json" \
@@ -341,6 +407,7 @@ cmd_status() {
       tree: $tree,
       has_work_order: $has_work_order,
       stamp_fresh: $stamp_fresh,
+      auto_ship_allowed: $auto_ship_allowed,
       gh_user: $gh_user,
       pr: $pr,
       foreign_pr: (if $pr != null and $gh_user != "" then ($pr.author.login != $gh_user) else false end),
@@ -360,6 +427,8 @@ cmd_stamp_begin() {
   done
   local root dirty tree head branch
   root=$(resolve_root "$root_arg")
+  # Retire any prior clean stamp immediately so a failed rerun cannot leave stale green behind.
+  rm -f "$root/.factory/validation-stamp" "$root/.factory/validation-pending"
   dirty=$(git -C "$root" status --porcelain 2>/dev/null || echo "err")
   if [ -n "$dirty" ]; then
     echo "stamp-begin: working tree is not clean — commit or stash changes before validating." >&2
@@ -367,10 +436,23 @@ cmd_stamp_begin() {
   fi
   tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
   head=$(git -C "$root" rev-parse HEAD)
-  branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  branch=$(current_branch_of "$root")
   ensure_exclude "$root"
   mkdir -p "$root/.factory"
   printf '%s %s %s %s\n' "$tree" "$head" "$branch" "$(iso_now)" > "$root/.factory/validation-pending"
+}
+
+cmd_stamp_fail() {
+  local root_arg="$PWD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      *) shift ;;
+    esac
+  done
+  local root
+  root=$(resolve_root "$root_arg")
+  rm -f "$root/.factory/validation-stamp" "$root/.factory/validation-pending"
 }
 
 cmd_stamp_clean() {
@@ -396,7 +478,7 @@ cmd_stamp_clean() {
   fi
   cur_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
   cur_head=$(git -C "$root" rev-parse HEAD)
-  cur_branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  cur_branch=$(current_branch_of "$root")
   read -r p_tree p_head p_branch _pts < "$pending"
   if [ "$cur_tree" != "$p_tree" ] || [ "$cur_head" != "$p_head" ] || [ "$cur_branch" != "$p_branch" ]; then
     rm -f "$pending"
@@ -426,7 +508,8 @@ cmd_record_review() {
   local root state_file head tree now
   root=$(resolve_root "$root_arg")
   state_file="$root/.factory/state.json"
-  [ -f "$state_file" ] || { echo "No active work order" >&2; exit 1; }
+  # Standalone reviews outside an active work order exit 0 cleanly without mutating state.
+  [ -f "$state_file" ] || exit 0
   head=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
   tree=$(git -C "$root" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")
   now=$(iso_now)
@@ -438,7 +521,6 @@ cmd_record_review() {
   mv "$tmp" "$state_file"
 }
 
-# Parse shell command into JSON actions: [{kind:"push"|"pr"|"merge", target_dir:"..."}]
 parse_cmd_actions() {
   local cwd="$1" cmd="$2"
   python3 -c '
@@ -450,13 +532,10 @@ def split_segments(s):
     lex = shlex.shlex(s, posix=True)
     lex.whitespace_split = False
     lex.commenters = "#"
-    # Preserve shell operators as standalone tokens
     lex.wordchars += "/.-_:=~@+%^{}[]$*,?"
-    tokens = []
     try:
         tokens = list(lex)
     except ValueError:
-        # Unbalanced quotes fallback: simple whitespace split
         return [s.split()]
     segs, cur = [], []
     i = 0
@@ -488,7 +567,6 @@ actions = []
 for seg in split_segments(cmd):
     if not seg:
         continue
-    # Strip leading env assignments like FOO=bar (must NOT bypass gate)
     idx = 0
     while idx < len(seg) and "=" in seg[idx] and not seg[idx].startswith("-"):
         idx += 1
@@ -547,7 +625,6 @@ cmd_check_cmd() {
     esac
   done
 
-  # Process-env-only override (never read from command string, never printed to model)
   if [ "${FACTORY_SKIP_GATE:-}" = "1" ]; then
     jq -n '{decision:"allow",reason:""}'
     exit 0
@@ -594,12 +671,11 @@ cmd_check_cmd() {
             '{decision:"deny",reason:$r}'
           exit 0
         fi
-        local stakes cfg auto_ship
+        local stakes cfg
         stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
         cfg=$(load_config_json "$root")
-        auto_ship=$(printf '%s' "$cfg" | jq -r '.auto_ship // true')
-        if [ "$stakes" = "high" ] || [ "$auto_ship" != "true" ]; then
-          jq -n --arg r "Factory gate: merge requires explicit human confirmation (stakes=$stakes, auto_ship=$auto_ship)." \
+        if ! can_auto_ship "$stakes" "$cfg"; then
+          jq -n --arg r "Factory gate: merge requires explicit human confirmation (stakes=$stakes)." \
             '{decision:"ask",reason:$r}'
           exit 0
         fi
@@ -629,10 +705,11 @@ cmd_session_start() {
   done
 
   # Suppress completely for dispatched Orca workers / subagents
-  if [ -n "${ORCA_DISPATCH_ID:-}" ] || [ -n "${ORCA_TASK_ID:-}" ] || [ -n "${ORCA_WORKER_ID:-}" ] || [ "${FACTORY_SUPPRESS_SESSION_START:-}" = "1" ]; then
+  if [ -n "${ORCA_DISPATCH_ID:-}" ] || [ -n "${ORCA_TASK_ID:-}" ] || [ -n "${ORCA_WORKER_ID:-}" ] \
+     || [ -n "${ORCA_AGENT_WORKER:-}" ] || [ "${FACTORY_SUPPRESS_SESSION_START:-}" = "1" ]; then
     exit 0
   fi
-  if printf '%s' "$user_input" | grep -qE '(^|\n)(Task ID:|Dispatch ID:)'; then
+  if printf '%s' "$user_input" | grep -qiE '(Task ID:|Dispatch ID:|Your task ID is|Your dispatch ID is|FACTORY_SUPPRESS_SESSION_START)'; then
     exit 0
   fi
 
@@ -647,7 +724,7 @@ cmd_session_start() {
   stakes=$(jq -r '.stakes // "standard"' "$state_file")
   expected_branch=$(jq -r '.branch // ""' "$state_file")
   step=$(jq -r '.current_step // "order"' "$state_file")
-  actual_branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "DETACHED")
+  actual_branch=$(current_branch_of "$root")
   if check_stamp_fresh "$root"; then stamp_state="clean"; fi
 
   local warnings=""
@@ -687,7 +764,7 @@ cmd_archive() {
       *) shift ;;
     esac
   done
-  local root common_dir archive_dir branch slug dest
+  local root common_dir archive_dir branch slug order_id dest
   root=$(resolve_root "$root_arg")
   common_dir=$(git -C "$root" rev-parse --git-common-dir)
   case "$common_dir" in
@@ -696,9 +773,22 @@ cmd_archive() {
   esac
   archive_dir="$common_dir/factory-archive"
   mkdir -p "$archive_dir"
-  branch=$(git -C "$root" branch --show-current 2>/dev/null || echo "detached")
+  if [ -f "$root/.factory/state.json" ]; then
+    branch=$(jq -r '.branch // empty' "$root/.factory/state.json")
+    order_id=$(jq -r '.id // empty' "$root/.factory/state.json")
+  else
+    branch=""
+    order_id=""
+  fi
+  [ -n "$branch" ] || branch=$(current_branch_of "$root")
+  [ -n "$order_id" ] || order_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
   slug=$(printf '%s' "$branch" | tr '/ ' '--' | tr -cd 'a-zA-Z0-9._-')
-  dest="$archive_dir/$(date -u +%Y-%m-%d)-${slug}.md"
+  dest="$archive_dir/${order_id}-${slug}.md"
+  local suffix=1
+  while [ -e "$dest" ]; do
+    dest="$archive_dir/${order_id}-${slug}-${suffix}.md"
+    suffix=$((suffix + 1))
+  done
 
   {
     printf '# Work Order Archive (%s)\n\n' "$(iso_now)"
@@ -737,6 +827,7 @@ case "$SUBCMD" in
   status) cmd_status "$@" ;;
   stamp-begin) cmd_stamp_begin "$@" ;;
   stamp-clean) cmd_stamp_clean "$@" ;;
+  stamp-fail) cmd_stamp_fail "$@" ;;
   record-review) cmd_record_review "$@" ;;
   check-cmd) cmd_check_cmd "$@" ;;
   session-start) cmd_session_start "$@" ;;

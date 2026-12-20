@@ -1,10 +1,13 @@
 #!/usr/bin/env bun
 /**
  * Full-tree validator for the factory plugin repository:
- *  1. agentskills.io frontmatter schema (name format, <=64 chars, matches dir; description <=1024 chars)
- *  2. SKILL.md line budget (<=150 lines)
+ *  1. agentskills.io frontmatter schema parsed with real YAML (Bun.YAML.parse)
+ *     - name: string, ^[a-z0-9]+(-[a-z0-9]+)*$, <=64 chars, matches directory
+ *     - description: non-empty string, <=1024 chars
+ *  2. SKILL.md line budget (<=150 lines, excluding trailing newline)
  *  3. Relative markdown link resolution across all .md files under plugins/factory/
- *  4. Cross-harness portability lint (no Claude-only macros, hardcoded model names, or heredocs)
+ *  4. Cross-harness portability lint (Claude macros !`...`, ${CLAUDE_PLUGIN_ROOT},
+ *     AskUserQuestion, ToolSearch, hardcoded Haiku/Sonnet/Opus, heredocs <<eof / <<EOF)
  *  5. Homelab / project leak detection
  *  6. JSON manifest syntax & version parity across Claude, Codex, and Antigravity manifests
  */
@@ -21,11 +24,11 @@ const MD_LINK_RE = /\[[^\]]*\]\(([^)]+)\)/g;
 
 const FORBIDDEN_PATTERNS: { label: string; regex: RegExp }[] = [
   { label: "Claude plugin root variable", regex: /\$\{CLAUDE_PLUGIN_ROOT\}/ },
-  { label: "Claude inline bash macro", regex: /!`[^`]+`!/ },
+  { label: "Claude inline bash macro", regex: /!`[^`\n]+`/ },
   { label: "Claude-specific AskUserQuestion", regex: /\bAskUserQuestion\b/ },
   { label: "Claude-specific ToolSearch", regex: /\bToolSearch\b/ },
   { label: "Hardcoded Claude model tier", regex: /\b(Haiku|Sonnet|Opus)\b/ },
-  { label: "Shell heredoc in skill/procedure", regex: /<<-?\s*['"]?[A-Z_]+['"]?/ },
+  { label: "Shell heredoc in skill/procedure", regex: /<<-?\s*['"]?[A-Za-z_][A-Za-z0-9_]*['"]?/ },
   { label: "Project leak (nomad/watchtower/forgejo/cluster)", regex: /\b(nomad|watchtower|forgejo|tools\/cluster)\b/i },
 ];
 
@@ -41,39 +44,10 @@ function addIssue(file: string, level: "ERROR" | "WARN", msg: string) {
   issues.push({ file: relative(REPO_ROOT, file), level, msg });
 }
 
-function parseSimpleYaml(block: string): Record<string, string> {
-  const out: Record<string, string> = {};
-  const lines = block.split("\n");
-  let currentKey: string | null = null;
-  let multiline: string[] = [];
-
-  const flush = () => {
-    if (currentKey !== null) {
-      out[currentKey] = multiline.join(" ").trim();
-      currentKey = null;
-      multiline = [];
-    }
-  };
-
-  for (const line of lines) {
-    if (/^\s*#/.test(line) || line.trim() === "") continue;
-    const kv = line.match(/^([a-zA-Z0-9_-]+):\s*(.*)$/);
-    if (kv && !line.startsWith(" ")) {
-      flush();
-      const [, key, rawVal] = kv;
-      const val = rawVal.trim();
-      if (val === ">" || val === ">-" || val === "|" || val === "|-") {
-        currentKey = key;
-        multiline = [];
-      } else {
-        out[key] = val.replace(/^["']|["']$/g, "");
-      }
-    } else if (currentKey !== null && /^\s+/.test(line)) {
-      multiline.push(line.trim());
-    }
-  }
-  flush();
-  return out;
+function countLines(text: string): number {
+  if (text.length === 0) return 0;
+  const normalized = text.endsWith("\n") ? text.slice(0, -1) : text;
+  return normalized.split("\n").length;
 }
 
 async function walkFiles(dir: string): Promise<string[]> {
@@ -142,37 +116,44 @@ async function validateMarkdownAndSkills() {
     const isSkill = rel.startsWith("skills/") && basename(file) === "SKILL.md";
     const isTemplate = rel.startsWith("templates/");
 
-    // 1. Skill frontmatter & line budget
     if (isSkill) {
       const dirName = basename(dirname(file));
       const match = raw.match(FRONTMATTER_RE);
       if (!match) {
         addIssue(file, "ERROR", "Missing YAML frontmatter");
       } else {
-        const fm = parseSimpleYaml(match[1]);
-        if (!fm.name) {
-          addIssue(file, "ERROR", 'Missing required "name" frontmatter field');
-        } else {
-          if (fm.name.length > 64 || !NAME_RE.test(fm.name)) {
-            addIssue(file, "ERROR", `Invalid skill name "${fm.name}" (must match ^[a-z0-9]+(-[a-z0-9]+)*$, <=64 chars)`);
+        try {
+          const parsed = Bun.YAML.parse(match[1]);
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            addIssue(file, "ERROR", "YAML frontmatter must parse to a mapping object");
+          } else {
+            const fm = parsed as Record<string, unknown>;
+            if (typeof fm.name !== "string" || fm.name.trim() === "") {
+              addIssue(file, "ERROR", 'Missing or non-string required "name" frontmatter field');
+            } else {
+              if (fm.name.length > 64 || !NAME_RE.test(fm.name)) {
+                addIssue(file, "ERROR", `Invalid skill name "${fm.name}" (must match ^[a-z0-9]+(-[a-z0-9]+)*$, <=64 chars)`);
+              }
+              if (fm.name !== dirName) {
+                addIssue(file, "ERROR", `Skill name "${fm.name}" does not match folder name "${dirName}"`);
+              }
+            }
+            if (typeof fm.description !== "string" || fm.description.trim() === "") {
+              addIssue(file, "ERROR", 'Missing or non-string required "description" frontmatter field');
+            } else if (fm.description.length > 1024) {
+              addIssue(file, "ERROR", `Skill description exceeds 1024 chars (${fm.description.length})`);
+            }
           }
-          if (fm.name !== dirName) {
-            addIssue(file, "ERROR", `Skill name "${fm.name}" does not match folder name "${dirName}"`);
-          }
-        }
-        if (!fm.description || fm.description.length === 0) {
-          addIssue(file, "ERROR", 'Missing required "description" frontmatter field');
-        } else if (fm.description.length > 1024) {
-          addIssue(file, "ERROR", `Skill description exceeds 1024 chars (${fm.description.length})`);
+        } catch (err) {
+          addIssue(file, "ERROR", `Invalid YAML frontmatter: ${err instanceof Error ? err.message : err}`);
         }
       }
-      const lineCount = raw.split("\n").length;
+      const lineCount = countLines(raw);
       if (lineCount > 150) {
         addIssue(file, "ERROR", `SKILL.md exceeds 150-line budget (${lineCount} lines)`);
       }
     }
 
-    // 2. Relative link resolution (skip templates containing placeholder links like <file>.md)
     if (!isTemplate) {
       let m: RegExpExecArray | null;
       MD_LINK_RE.lastIndex = 0;
@@ -194,7 +175,6 @@ async function validateMarkdownAndSkills() {
       }
     }
 
-    // 3. Cross-harness portability & leak checks (skip README.md & evals/)
     if (rel.startsWith("skills/") || rel.startsWith("procedures/") || rel.startsWith("references/")) {
       for (const rule of FORBIDDEN_PATTERNS) {
         if (rule.regex.test(raw)) {

@@ -13,7 +13,7 @@ If invoked with no arguments or `help`, print the station map below and stop.
 
 ## Station Map
 
-| Command | Purpose |
+| Command (or `/factory:<name>` on Claude) | Purpose |
 |---|---|
 | `/factory <task>` | End-to-end autonomous work order (trims steps by Complexity × Stakes) |
 | `/blueprint <idea>` | Standalone upstream design (`spike → decision → blueprint → redline`) |
@@ -26,10 +26,13 @@ If invoked with no arguments or `help`, print the station map below and stop.
 
 ## End-to-End Execution Loop
 
-When given a task (or resuming an active work order), execute deterministically one procedure at a time — **never load every procedure upfront**:
+Resolve the plugin gate script path once relative to this loaded `SKILL.md` (`<plugin-root>/scripts/factory-gate.sh`, quoted for spaces) and keep the target project repository as `--root <repo>`. Load **only one procedure at a time**:
 
-1. Run `../../scripts/factory-gate.sh status --json` and `../../scripts/factory-gate.sh next`.
-2. Load **only** the procedure for the current/next step from `../../procedures/`:
+1. Run `"<gate>" status --root "<repo>" --json` and `"<gate>" next --root "<repo>"`.
+2. Determine the active step:
+   - No active work order → start at `order` (passing `--mode plan-only`, `local-only`, or `no-auto-ship` if requested).
+   - Active work order resuming → resume `current_step` if unfinished, else `next_step`. Stop when `next_step` is `done`.
+3. Load **only** the matching procedure from `<plugin-root>/procedures/`:
    - `order` → [01-order.md](../../procedures/01-order.md)
    - `spike` → [02-spike.md](../../procedures/02-spike.md)
    - `decision` → [03-decision.md](../../procedures/03-decision.md)
@@ -41,6 +44,5 @@ When given a task (or resuming an active work order), execute deterministically 
    - `inspect` → [09-inspect.md](../../procedures/09-inspect.md)
    - `pack` → [10-pack.md](../../procedures/10-pack.md)
    - `ship` → [11-ship.md](../../procedures/11-ship.md)
-3. Complete the loaded procedure, advance `.factory/state.json` via `factory-gate.sh advance --step <next>`, and continue seamlessly to the next enabled step on the route.
-4. **Modifiers:** Respect `local only` (stop after `inspect`), `plan only` (stop after `redline`), or `no auto-ship` (stop after `pack`).
+4. After finishing a step, run `"<gate>" next --root "<repo>"`. If `next_step` is `done`, stop and report; otherwise advance via `"<gate>" advance --root "<repo>" --step <next_step>` and continue.
 5. **Andon Cord (stop and surface to the user only when):** genuine product/business ambiguity has no codebase answer, a persisted circuit breaker trips (3 strikes / 2 rework or CI cycles / push budget), a third-party upstream fork requires publication consent, or merging `stakes: high`.

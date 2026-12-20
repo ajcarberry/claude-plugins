@@ -11,7 +11,8 @@ CWD=$(printf '%s' "$INPUT" | jq -r '.cwd // empty')
 [ -n "$CWD" ] || CWD="$PWD"
 
 if [ "$EVENT" = "SessionStart" ]; then
-  CTX=$("$GATE" session-start --cwd "$CWD" || true)
+  USER_INPUT=$(printf '%s' "$INPUT" | jq -r '.prompt // .last_user_input // empty')
+  CTX=$("$GATE" session-start --cwd "$CWD" --user-input "$USER_INPUT" || true)
   if [ -n "$CTX" ]; then
     jq -n --arg c "$CTX" '{hookSpecificOutput:{hookEventName:"SessionStart",additionalContext:$c}}'
   fi

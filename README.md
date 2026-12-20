@@ -24,6 +24,8 @@ One self-contained plugin (`plugins/factory/`) with **8 Active entrypoint skills
 
 ### Entrypoint Skills
 
+*(On Claude Code, plugin skills are also invocable with the plugin namespace, e.g., `/factory:validate`, `/factory:inspect`, `/factory:ship`.)*
+
 | Skill | Mode | Purpose |
 |---|---|---|
 | `/factory` | Active | End-to-end work-order runner or station map (no args) |

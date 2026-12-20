@@ -258,19 +258,104 @@ check "AGY SessionStart emits injectSteps" "yes" "$(echo "$agy_ss" | jq -r 'if (
 agy_ss_worker=$(jq -n --arg cwd "$REPO2" '{cwd:$cwd,hookEventName:"SessionStart",lastUserInput:"Task ID: t1\nDispatch ID: d1"}' | bash "$AGY_HOOK")
 check "AGY SessionStart suppressed for worker preamble" "{}" "$agy_ss_worker"
 
-# 12. Persisted push budget enforcement
+# 12. Persisted push budget enforcement (bump without --step keeps current_step intact)
+bash "$GATE" advance --root "$REPO2" --step pack >/dev/null
 for _ in 1 2 3 4 5 6; do
-  bash "$GATE" advance --root "$REPO2" --step pack --bump push_count >/dev/null
+  bash "$GATE" advance --root "$REPO2" --bump push_count >/dev/null
 done
+check "bump push_count without --step does not complete pack" "no" \
+  "$(jq -r '.completed_steps | index("pack") != null | if . then "yes" else "no" end' "$REPO2/.factory/state.json")"
 claude_pre "$REPO2" "git push" >/dev/null 2>&1
 check "push blocked once persisted push budget exceeded" "2" "$?"
 
-# 13. Archive & clean
-arch_path=$(bash "$GATE" archive --root "$REPO2")
-check "archive succeeds" "0" "$?"
-check "archive file exists in git-common-dir" "yes" "$([ -f "$arch_path" ] && echo yes || echo no)"
+# 13. Archive uniqueness (two archives same day/branch never clobber) & clean
+arch_path1=$(bash "$GATE" archive --root "$REPO2")
+check "archive #1 succeeds" "0" "$?"
+check "archive #1 file exists in git-common-dir" "yes" "$([ -f "$arch_path1" ] && echo yes || echo no)"
+arch_path2=$(bash "$GATE" archive --root "$REPO2")
+check "archive #2 succeeds" "0" "$?"
+check "archive #2 does not clobber archive #1" "yes" "$([ "$arch_path1" != "$arch_path2" ] && [ -f "$arch_path2" ] && echo yes || echo no)"
 bash "$GATE" clean --root "$REPO2" >/dev/null
 check "clean removes .factory/" "no" "$([ -d "$REPO2/.factory" ] && echo yes || echo no)"
+
+# 14. Regression tests for Phase 4 QA findings:
+# 14a. next after init -> advance -> terminal
+REPO3="$T/qa regression"
+git init -q -b main "$REPO3"
+git -C "$REPO3" config user.email "test@example.com"
+git -C "$REPO3" config user.name "Test"
+echo "1" > "$REPO3/x.txt"
+git -C "$REPO3" add x.txt && git -C "$REPO3" commit -q -m "init"
+git -C "$REPO3" checkout -q -b feat/qa
+
+bash "$GATE" init --root "$REPO3" --task "Test routing" --stakes standard --tier 2 >/dev/null
+nxt1=$(bash "$GATE" next --root "$REPO3")
+check "next succeeds after init (exit 0)" "0" "$?"
+check "next after order on tier 2 is test-first" "test-first" "$(echo "$nxt1" | jq -r '.next_step')"
+bash "$GATE" advance --root "$REPO3" --step ship >/dev/null
+nxt_end=$(bash "$GATE" next --root "$REPO3")
+check "next at terminal step ship is done" "done" "$(echo "$nxt_end" | jq -r '.next_step')"
+
+# 14b. set-stakes high rebuilds route to include blueprint & redline
+bash "$GATE" init --root "$REPO3" --task "Promote stakes" --stakes standard --tier 2 >/dev/null
+bash "$GATE" set-stakes --root "$REPO3" --stakes high >/dev/null
+check "set-stakes high rebuilds route with spike" "spike" "$(bash "$GATE" next --root "$REPO3" | jq -r '.next_step')"
+
+# 14c. plan-only mode on tier 2 terminates before test-first
+bash "$GATE" clean --root "$REPO3" >/dev/null
+bash "$GATE" init --root "$REPO3" --task "Plan only" --stakes standard --tier 2 --mode plan-only >/dev/null
+check "plan-only on tier 2 stops at order (next=done)" "done" "$(bash "$GATE" next --root "$REPO3" | jq -r '.next_step')"
+
+# 14d. auto_ship: false and auto_ship_max_stakes: low actually gate merge!
+bash "$GATE" clean --root "$REPO3" >/dev/null
+mkdir -p "$REPO3/.agents"
+printf '{"auto_ship":false}\n' > "$REPO3/.agents/factory.json"
+git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "disable auto_ship"
+bash "$GATE" init --root "$REPO3" --task "Std auto_ship check" --stakes standard --tier 2 >/dev/null
+bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
+bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+claude_no_auto=$(claude_pre "$REPO3" "gh pr merge 1 --squash")
+check "explicit auto_ship:false forces ask on standard merge" "ask" \
+  "$(echo "$claude_no_auto" | jq -r '.hookSpecificOutput.permissionDecision // empty')"
+printf '{"auto_ship":true,"auto_ship_max_stakes":"low"}\n' > "$REPO3/.agents/factory.json"
+git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "cap auto_ship to low"
+bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
+bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+claude_low_cap=$(claude_pre "$REPO3" "gh pr merge 1 --squash")
+check "auto_ship_max_stakes:low forces ask on standard merge" "ask" \
+  "$(echo "$claude_low_cap" | jq -r '.hookSpecificOutput.permissionDecision // empty')"
+git -C "$REPO3" rm -q .agents/factory.json && git -C "$REPO3" commit -q -m "cleanup config"
+
+# 14e. stamp-begin retires prior clean stamp so failed rerun cannot stay fresh
+bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
+bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
+check "stamp-begin retires prior clean stamp immediately" "false" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO3" --json | jq -r '.stamp_fresh')"
+bash "$GATE" stamp-fail --root "$REPO3" >/dev/null
+check "stamp-fail leaves stamp_fresh false" "false" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO3" --json | jq -r '.stamp_fresh')"
+
+# 14f. standalone record-review without active work order exits 0 cleanly
+bash "$GATE" clean --root "$REPO3" >/dev/null
+bash "$GATE" record-review --root "$REPO3" --target blueprint --provider codex --verdict clean --blockers 0
+check "standalone record-review exits 0 with no work order" "0" "$?"
+
+# 14g. detached HEAD validation succeeds cleanly
+DET_SHA=$(git -C "$REPO3" rev-parse HEAD)
+git -C "$REPO3" checkout -q "$DET_SHA"
+bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
+bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+check "detached HEAD validation stamp_fresh is true" "true" \
+  "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO3" --json | jq -r '.stamp_fresh')"
+git -C "$REPO3" checkout -q feat/qa
+
+# 14h. real Orca worker preamble ("Your task ID is ...") suppresses SessionStart on AGY & Claude
+bash "$GATE" init --root "$REPO3" --task "Worker test" --stakes standard --tier 2 >/dev/null
+agy_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hookEventName:"SessionStart",lastUserInput:"Your task ID is task_abc. Do read-only review."}' | bash "$AGY_HOOK")
+check "AGY SessionStart suppressed for real Orca preamble" "{}" "$agy_real_worker"
+claude_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hook_event_name:"SessionStart",prompt:"Your task ID is task_abc. FACTORY_SUPPRESS_SESSION_START: 1"}' | bash "$CLAUDE_HOOK")
+check "Claude SessionStart suppressed for real Orca preamble" "" "$claude_real_worker"
 
 echo "---"
 echo "Passed: $pass  Failed: $fail"

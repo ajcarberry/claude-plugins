@@ -27,6 +27,8 @@ agy plugin install https://github.com/ajcarberry/claude-plugins/tree/main/plugin
 
 ## Entrypoint Skills
 
+*(On Claude Code, plugin skills are namespaced as `/factory:<name>`, e.g., `/factory:validate`, `/factory:inspect`, `/factory:ship`.)*
+
 * **`/factory`** — End-to-end work-order runner (`order → spike → decision → blueprint → redline → test-first → build → validate → inspect → pack → ship`), trimming unneeded steps by Complexity × Stakes.
 * **`/blueprint`** — Standalone upstream design (`spike → decision → blueprint → redline`).
 * **`/validate`** — Standalone QA bench with content-addressed tree-hash validation stamp.
