@@ -1,0 +1,4 @@
+interface:
+  display_name: "Factory Upkeep"
+policy:
+  allow_implicit_invocation: false

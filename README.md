@@ -1,84 +1,95 @@
-# Claude Plugins
+# Factory
 
-Development and product workflow plugins for
-[Claude Code](https://code.claude.com/docs).
+A cross-harness **Software Factory** plugin for **Claude Code**, **OpenAI Codex**, **Google Antigravity**, and **Orca** — built from a single canonical plugin directory (`plugins/factory/`).
 
-Four plugins, each useful alone. Launchpad is the only one that calls the others —
-always optionally, with a stated fallback.
+Modeled on lean manufacturing principles (Toyota Production System: **Jidoka** autonomation, **Poka-Yoke** deterministic gates, **Set-Based Concurrent Engineering**, **Kaizen**, and **5S**) to minimize human-in-the-loop bottlenecks without sacrificing verification discipline.
 
-## Plugins
+## Architecture
 
-### [launchpad](plugins/launchpad/) — dev lifecycle
+One self-contained plugin (`plugins/factory/`) with **8 Active entrypoint skills**, **2 Shared Passive standards**, lazy-loaded station procedures (`procedures/`), and deterministic Poka-Yoke hooks (`scripts/factory-gate.sh`).
 
+### Production Line (`/factory`)
+
+```text
+/factory <task>
+  └─▶ order → spike → decision → blueprint → redline → test-first → build → validate → inspect → pack → ship
 ```
-IDEA → /stage → /mission-plan* → /launch → /orbit → /land        (* optional)
-```
 
-Worktree + mission brief + stakes tier, spec + work packets, orchestrated or
-express implementation, validate → self-review → PR → iterate, merge + cleanup.
-Iron-Law flight rules (verification, TDD, systematic debugging) auto-invoke during
-implementation; hooks enforce a dirty/clean validation stamp so nothing gets
-pushed or merged unvalidated.
+* **`order`** classifies **Complexity × Stakes** (`Tier 1–4`) and writes `.factory/state.json`, automatically skipping unnecessary design stations on trivial or scoped work.
+* **`spike`** & **`decision`** support wide partitioned discovery and Set-Based multi-provider exploration on complex work orders.
+* **`test-first`** authors failing acceptance checks *before* **`build`** writes production code.
+* **`validate`** runs project overrides (`.agents/validation.md` → `.claude/validation.md`) or discovered build/test/lint/E2E checks on a clean tree and writes a **content-addressed tree-hash stamp** (`clean <tree-sha> <head-sha> <branch>`).
+* **`inspect`** runs pinned-commit independent QA (opt-in cross-provider via Orca or fresh-context subagent), with 3rd-provider arbitration on Tier 2–3 disputes.
+* **`pack`** & **`ship`** handle push, PR creation, bounded CI self-heal, PR feedback iteration, and `auto_ship` for `low`/`standard` stakes (`stakes: high` always requires human confirmation at merge).
 
-### [tpm](plugins/tpm/) — product lifecycle
+### Entrypoint Skills
 
-Signals in, decisions out — built for a TPM/maintainer running an OSS project:
+*(On Claude Code, plugin skills are also invocable with the plugin namespace, e.g., `/factory:validate`, `/factory:inspect`, `/factory:ship`.)*
 
-- `/feedback` — Discord/Slack/GitHub signal → ranked themes with evidence; `dig`
-  mode investigates flagged themes
-- `/triage` — issues/PRs classified against the roadmap; alignment replies drafted
-- `/roadmap` — proactive planning or reactive slotting with explicit displacement
-- `/spec` — idea → spec; the handoff to launchpad
-- `/comms` — community and exec-sponsor updates from the same facts (drafts only)
-
-### [docs](plugins/docs/)
-
-`/docs` (gap detection and repair; focused review mode) + the `writing-docs` skill:
-Diátaxis types, a default style guide, and a project override (`docs/STYLE.md`
-supersedes).
-
-### [commit](plugins/commit/)
-
-`/commit` + `commit-conventions`: related changes staged together, messages in the
-project's own convention (documented → inferred from git log → default), never
-pushes unasked.
-
-## Global baseline
-
-[`global/`](global/) versions a ~40-line `~/.claude/CLAUDE.md` — surgical changes,
-think-before-coding, goal-driven execution — with an installer.
+| Skill | Mode | Purpose |
+|---|---|---|
+| `/factory` | Active | End-to-end work-order runner or station map (no args) |
+| `/blueprint` | Active | Standalone upstream design (`spike → decision → blueprint → redline`) |
+| `/validate` | Active | Standalone QA bench & tree-hash stamp |
+| `/inspect` | Active | Standalone pinned-commit QA inspection |
+| `/commit` | Active | Standalone atomic staging & commit (`git commit -F`) |
+| `/ship` | Active | Standalone PR merge, traveler archive & `.factory/` closeout |
+| `/kaizen` | Active | Post-ship 5-Whys harness hardening (sensors first, `AGENTS.md` second) |
+| `/upkeep` | Active | Diagnostic maintenance router (`5s`, `calibrate`, `deps`, `docs`) |
+| `commit-conventions` | Shared Passive | Atomicity & message-style standard |
+| `writing-docs` | Shared Passive | Diátaxis types, style guide & `docs/STYLE.md` override |
 
 ## Installation
 
-Add to your project's `.claude/settings.json`:
+### Claude Code
+
+```text
+/plugin install factory --marketplace ajcarberry/claude-plugins
+```
+
+### OpenAI Codex
+
+```bash
+codex plugin marketplace add ajcarberry/claude-plugins
+codex plugin add factory@factory
+```
+
+Trust the bundled hooks once via `/hooks` inside Codex.
+
+### Google Antigravity
+
+```bash
+agy plugin install https://github.com/ajcarberry/claude-plugins/tree/main/plugins/factory
+```
+
+### Global Agent Rules
+
+[`global/`](global/) versions a lean ~35-line `AGENTS.md` baseline and symlinks it across Claude Code (`~/.claude/CLAUDE.md`), Antigravity (`~/.gemini/config/AGENTS.md`), and Codex (`~/.codex/AGENTS.md`):
+
+```bash
+bash global/install.sh
+```
+
+## Configuration (`.agents/factory.json`)
+
+Configure defaults globally at `~/.agents/factory.json` or narrow per repository at `<repo>/.agents/factory.json`:
 
 ```json
 {
-  "extraKnownMarketplaces": {
-    "claude-plugins": {
-      "source": { "source": "github", "repo": "ajcarberry/claude-plugins" }
-    }
-  },
-  "enabledPlugins": {
-    "launchpad@claude-plugins": true,
-    "tpm@claude-plugins": true,
-    "docs@claude-plugins": true,
-    "commit@claude-plugins": true
-  }
+  "auto_ship": true,
+  "auto_ship_max_stakes": "standard",
+  "multi_provider": false,
+  "providers": ["claude", "codex", "antigravity"],
+  "allowed_repos": []
 }
 ```
 
-For local development, use a directory source instead:
+## Migrating from v1 (`launchpad`, `tpm`, `docs`, `commit`)
 
-```json
-{
-  "extraKnownMarketplaces": {
-    "claude-plugins": {
-      "source": { "source": "directory", "path": "/absolute/path/to/claude-plugins" }
-    }
-  }
-}
-```
+The previous four-plugin layout (`personal-cc-plugins`) has been consolidated into the single `factory` plugin (retiring product/OSS `tpm` commands `feedback`, `triage`, `roadmap`, and `comms`). Before enabling `factory`:
+
+1. Disable or uninstall `launchpad`, `tpm`, `docs`, and `commit` so old `PreToolUse` hooks do not overlap with `factory`.
+2. Any active `.claude/mission/` directory is migrated automatically to `.factory/` the first time `factory-gate.sh init` runs.
 
 ## License
 

@@ -1,0 +1,20 @@
+name: Validate Factory Plugin
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: oven-sh/setup-bun@v2
+
+      - name: Validate manifests, skills, links, and portability
+        run: bun scripts/validate-skills.ts
+
+      - name: Run deterministic gate & hook bypass probe suite
+        run: bash plugins/factory/scripts/factory-gate.test.sh

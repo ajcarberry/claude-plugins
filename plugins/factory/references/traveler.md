@@ -1,0 +1,35 @@
+# Traveler Schema (`.factory/`)
+
+`.factory/` is the ephemeral shop-floor record for one work order. It is kept out of git via `$(git rev-parse --git-common-dir)/info/exclude` (never `.gitignore`).
+
+```text
+.factory/
+├── state.json            # Deterministic traveler: task, tier, stakes_floor, route, counters, reviews
+├── spec.md               # Blueprint / technical plan (Tier 3–4, or copied/linked from specs/)
+├── log.md                # Append-only shift log (<=5 lines per entry; survives compaction)
+├── validation-stamp      # "clean <tree-sha> <head-sha> <branch> <ISO-8601>"
+└── packets/              # Optional parallel work-cell briefs (P1.md, P2.md, ...)
+```
+
+## Durability & Compaction
+
+- `state.json` and `log.md` are the source of truth across sessions and compactions.
+- Every rework cycle (`review_cycles`, `ci_cycles`, `push_count`) is incremented via `factory-gate.sh advance --bump <counter>`.
+- `stakes_floor` is strictly monotonic (never downgraded).
+- On `/ship`, `factory-gate.sh archive` writes a compact audit summary under `$(git rev-parse --git-common-dir)/factory-archive/` (and `/ship` posts a summary to the PR when available), then `factory-gate.sh clean` removes `.factory/`.
+
+## Configuration (`.agents/factory.json`)
+
+Optional global (`~/.agents/factory.json`) and repo-local (`<repo>/.agents/factory.json`) config:
+
+```json
+{
+  "auto_ship": true,
+  "auto_ship_max_stakes": "standard",
+  "multi_provider": false,
+  "providers": ["claude", "codex", "antigravity"],
+  "allowed_repos": []
+}
+```
+
+Repo-local config can narrow permissions (e.g., `"auto_ship": false`, `"multi_provider": false`). `stakes: high` always requires human merge confirmation regardless of `auto_ship`.

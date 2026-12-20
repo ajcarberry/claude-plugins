@@ -1,0 +1,4 @@
+interface:
+  display_name: "Factory Inspect"
+policy:
+  allow_implicit_invocation: false
