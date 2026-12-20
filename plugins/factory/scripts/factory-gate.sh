@@ -303,6 +303,7 @@ cmd_advance() {
     (if $bump == "review_cycles" then .review_cycles += 1
      elif $bump == "ci_cycles" then .ci_cycles += 1
      elif $bump == "push_count" then .push_count += 1
+     elif $bump == "flake_reruns" then .flake_reruns = ((.flake_reruns // 0) + 1)
      else . end) |
     .updated_at = $now
   ' "$state_file" > "$tmp"
