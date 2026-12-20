@@ -1,6 +1,6 @@
 ---
 type: regex
-pattern: "Command.*\\|.*Purpose"
+pattern: "Command.*factory:<name>.*Purpose"
 match: contains
 target: last_message
 ---

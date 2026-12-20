@@ -1,6 +1,6 @@
 ---
 type: regex
-pattern: "^(feat|fix|refactor|docs|style|perf|test|chore|build|ci|revert)(\\(|:)"
+pattern: "^[a-z]+(\\([^)]*\\))?!?: "
 flags: m
 match: not_contains
 target: last_message
