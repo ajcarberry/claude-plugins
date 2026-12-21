@@ -24,9 +24,8 @@ Check `~/.agents/factory.json` and `<repo>/.agents/factory.json`:
 
 ## Artifact Pinning & Isolation
 
-- **Blueprint (`/redline`):** Pin the blueprint path and current git SHA; forbid file edits, skill invocation, and sub-dispatching.
-- **Implementation (`/inspect`):** Require a clean working tree (`git status --porcelain` empty) and pin `HEAD` SHA + base SHA in the spec file (never pass inline heredocs).
-  - Include the explicit line `FACTORY_SUPPRESS_SESSION_START: 1` (and start the spec with `Read-only review worker — do not resume any work order or invoke plugin skills`) so worker hooks suppress active traveler context across all harnesses.
+- `factory-gate.sh brief --target blueprint|impl` writes the brief: pinned `HEAD` and base, the read-only rules, and the `FACTORY_SUPPRESS_SESSION_START: 1` line that keeps worker hooks from resuming the work order. It refuses a dirty tree. Pass the brief file to the reviewer; never inline heredocs.
+- **Implementation (`/inspect`):**
   - Read-only code inspection: `--worktree current`. After `worker_done`, verify `git status --porcelain` is empty and `HEAD` is unchanged; halt if violated.
   - When high-stakes reviewers execute tests or builds: use `--worktree new-child --setup skip`, verify the child checks out the pinned SHA and has dependencies ready before running tests.
 - Set bounded deadlines; on stall/timeout at Tier 4 escalate to the user, at Tier 2–3 fall back to a fresh subagent with logged degraded provenance.
