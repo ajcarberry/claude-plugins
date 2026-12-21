@@ -30,7 +30,7 @@ case "$DECISION" in
   allow)
     exit 0
     ;;
-  ask|deny)
+  ask)
     printf '%s\n' "$REASON" >&2
     exit 2
     ;;

@@ -1,5 +1,5 @@
 #!/bin/bash
-# Comprehensive behavior & bypass-probe test suite for factory-gate.sh and all
+# Behavior test suite for factory-gate.sh and all
 # three harness shims (Claude Code, Codex, Antigravity).
 # Run: bash plugins/factory/scripts/factory-gate.test.sh
 set -u
@@ -86,6 +86,19 @@ agy_pre() {
     | FACTORY_SKIP_GATE= FACTORY_TEST_OFFLINE=1 bash "$AGY_HOOK"
 }
 
+# Runs command $2 from directory $1 through all three hooks and prints "<Claude> <Antigravity> <Codex exit code>".
+hooks() {
+  local claude
+  { claude_pre "$1" "$2" 2>/dev/null > "$T/claude.out"; echo $? > "$T/claude.rc"; } &
+  agy_pre "$1" "$2" 2>/dev/null > "$T/agy.out" &
+  { codex_pre "$1" "$2" >/dev/null 2>&1; echo $? > "$T/codex.out"; } &
+  wait
+  claude=$(jq -r '.hookSpecificOutput.permissionDecision // empty' "$T/claude.out")
+  [ "$(cat "$T/claude.rc")" = "0" ] || claude="exit$(cat "$T/claude.rc")"
+  echo "${claude:-allow} $(jq -r '.decision' "$T/agy.out") $(cat "$T/codex.out")"
+}
+fresh() { FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$1" --json | jq -r '.stamp_fresh'; }
+
 # 1. Init creates .factory/state.json and excludes .factory/ via info/exclude
 bash "$GATE" init --root "$REPO" --task "Add feature" --stakes standard --tier 2 >/dev/null
 check "init creates state.json" "0" "$?"
@@ -112,45 +125,20 @@ git -C "$REPO2" commit -q -m "init"
 git -C "$REPO2" checkout -q -b feat/std
 bash "$GATE" init --root "$REPO2" --task "Scoped fix" --stakes standard --tier 2 >/dev/null
 
-# 3. Unvalidated push is blocked across all bypass variants (Fable C3 probes!)
-out=$(claude_pre "$REPO2" "git push" 2>&1); rc=$?
-check "bare git push blocked without stamp (Claude)" "2" "$rc"
-check_not_contains "error message never leaks bypass env var" "FACTORY_SKIP_GATE" "$out"
+# 3. Raw git and gh commands are not policed, even with an order that has no stamp: push and pr check them
+for c in "git push" "git -c k=v push" "gh pr create --title x --body y" "gh pr create --help" "gh pr ready 5" \
+  'git commit -m "docs: explain git push flow"' "git status"; do
+  check "the hook leaves '$c' alone" "allow allow 0" "$(hooks "$REPO2" "$c")"
+done
 
-claude_pre "$REPO2" "git -c k=v push" >/dev/null 2>&1
-check "git -c k=v push blocked" "2" "$?"
-
-claude_pre "$REPO2" "git --no-pager push origin feat/std" >/dev/null 2>&1
-check "git --no-pager push blocked" "2" "$?"
-
-claude_pre "$REPO2" "gh pr create --title x --body y" >/dev/null 2>&1
-check "gh pr create blocked without stamp" "2" "$?"
-
-claude_pre "$REPO2" "gh pr ready 5" >/dev/null 2>&1
-check "gh pr ready blocked without stamp" "2" "$?"
-
-claude_pre "$REPO2" "gh api -X PUT repos/o/r/pulls/5/merge" >/dev/null 2>&1
-check "gh api merge blocked without stamp" "2" "$?"
-
-# Inline env var in command string MUST NOT bypass!
-claude_pre "$REPO2" "echo FACTORY_SKIP_GATE=1; git push" >/dev/null 2>&1
-check "inline echo FACTORY_SKIP_GATE=1 cannot bypass" "2" "$?"
-
-claude_pre "$REPO2" "FACTORY_SKIP_GATE=1 git push" >/dev/null 2>&1
-check "command-prefixed FACTORY_SKIP_GATE=1 cannot bypass" "2" "$?"
-
-# Process env var (set by human) DOES bypass
-jq -n --arg cwd "$REPO2" --arg cmd "git push" \
-  '{cwd:$cwd,hook_event_name:"PreToolUse",tool_name:"Bash",tool_input:{command:$cmd}}' \
-  | FACTORY_SKIP_GATE=1 FACTORY_TEST_OFFLINE=1 bash "$CLAUDE_HOOK" >/dev/null 2>&1
-check "process env FACTORY_SKIP_GATE=1 bypasses" "0" "$?"
-
-# 4. False positive probe: commit message mentioning "git push" MUST pass!
-claude_pre "$REPO2" 'git commit -m "docs: explain git push flow"' >/dev/null 2>&1
-check "git commit mentioning git push is NOT blocked" "0" "$?"
-
-claude_pre "$REPO2" "git status" >/dev/null 2>&1
-check "git status passes" "0" "$?"
+# 4. The approval ask cannot be switched off from the command string, and never names the switch
+check "a command-prefixed FACTORY_SKIP_GATE=1 does not skip the ask" "ask force_ask 2" \
+  "$(hooks "$REPO2" "FACTORY_SKIP_GATE=1 \"$GATE\" merge --root \"$REPO\"")"
+out=$(codex_pre "$REPO2" "\"$GATE\" merge --root \"$REPO\"" 2>&1)
+check_not_contains "the ask never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
+jq -n --arg cwd "$REPO2" --arg cmd "\"$GATE\" merge --root \"$REPO\"" '{cwd:$cwd,tool_input:{command:$cmd}}' \
+  | FACTORY_SKIP_GATE=1 bash "$CODEX_HOOK" >/dev/null 2>&1
+check "process env FACTORY_SKIP_GATE=1 (set by a person) skips it" "0" "$?"
 
 # 5. Content-addressed tree-hash stamp lifecycle
 echo "dirty" >> "$REPO2/a.txt"
@@ -172,74 +160,27 @@ bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
 bash "$GATE" stamp-clean --root "$REPO2" >/dev/null
 check "stamp-clean succeeds when tree unchanged" "0" "$?"
 
-# Push now succeeds!
-claude_pre "$REPO2" "git push -u origin feat/std" >/dev/null 2>&1
-check "git push passes with valid tree-hash stamp (Claude)" "0" "$?"
+check "a clean stamp is fresh" "true" "$(fresh "$REPO2")"
 
-codex_pre "$REPO2" "git push -u origin feat/std" >/dev/null 2>&1
-check "git push passes with valid tree-hash stamp (Codex)" "0" "$?"
-
-agy_out=$(agy_pre "$REPO2" "git push -u origin feat/std")
-check "git push passes with valid stamp (AGY exit 0)" "0" "$?"
-check "AGY allow decision" "allow" "$(echo "$agy_out" | jq -r '.decision')"
-
-# 6. Shell edit / formatter edit immediately invalidates stamp (NO PostToolUse hook needed!)
+# 6. Any edit invalidates the stamp at once, with no PostToolUse hook
 echo "formatted" >> "$REPO2/a.txt"
-claude_pre "$REPO2" "git push" >/dev/null 2>&1
-check "shell edit invalidates stamp immediately" "2" "$?"
-
+check "shell edit invalidates stamp immediately" "false" "$(fresh "$REPO2")"
 git -C "$REPO2" add a.txt && git -C "$REPO2" commit -q -m "format"
-claude_pre "$REPO2" "git push" >/dev/null 2>&1
-check "new commit invalidates previous tree-hash stamp" "2" "$?"
+check "new commit invalidates previous tree-hash stamp" "false" "$(fresh "$REPO2")"
 
 # 7. Branch switch invalidates stamp!
 bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
 bash "$GATE" stamp-clean --root "$REPO2" >/dev/null
 git -C "$REPO2" checkout -q -b feat/other
-claude_pre "$REPO2" "git push" >/dev/null 2>&1
-check "branch switch invalidates stamp" "2" "$?"
+check "branch switch invalidates stamp" "false" "$(fresh "$REPO2")"
 git -C "$REPO2" checkout -q feat/std
 
-# 8. Antigravity deny returns exit 0 + camelCase protojson {"decision":"deny"}
-echo "change" >> "$REPO2/a.txt"
-agy_deny=$(agy_pre "$REPO2" "git push")
-check "AGY deny exits 0 (fail-open protection)" "0" "$?"
-check "AGY deny emits decision=deny" "deny" "$(echo "$agy_deny" | jq -r '.decision')"
-check_not_contains "AGY deny never leaks bypass env var" "FACTORY_SKIP_GATE" "$agy_deny"
-git -C "$REPO2" checkout -- a.txt
-
-# 9. Cross-worktree targeting with spaces in path!
+# 9. A stamp belongs to its own worktree, also with spaces in the path
 bash "$GATE" init --root "$WT" --task "Worktree task" --stakes standard --tier 2 >/dev/null
-claude_pre "$REPO2" "cd \"$WT\" && git push" >/dev/null 2>&1
-check "cd to unvalidated worktree with space in path blocks" "2" "$?"
-
+check "another worktree's stamp does not count" "true false" "$(fresh "$REPO2") $(fresh "$WT")"
 bash "$GATE" stamp-begin --root "$WT" >/dev/null
 bash "$GATE" stamp-clean --root "$WT" >/dev/null
-claude_pre "$REPO2" "git -C \"$WT\" push" >/dev/null 2>&1
-check "git -C to validated worktree with space in path passes" "0" "$?"
-
-# 10. Merge gate behavior: standard + auto_ship allows when stamped, high stakes forces human confirmation!
-# Standard repo (REPO2) is stamped & auto_ship=true by default:
-bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO2" >/dev/null
-claude_merge_std=$(claude_pre "$REPO2" "gh pr merge 10 --squash")
-check "standard auto_ship merge allowed when stamped (Claude)" "0" "$?"
-
-# High-stakes repo (REPO) stamped -> MUST ask on Claude, force_ask on AGY, deny on Codex!
-bash "$GATE" stamp-begin --root "$REPO" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO" >/dev/null
-claude_merge_hi=$(claude_pre "$REPO" "gh pr merge 10 --squash")
-check "high-stakes merge returns exit 0 with ask JSON (Claude)" "0" "$?"
-check "Claude high-stakes merge emits permissionDecision=ask" "ask" \
-  "$(echo "$claude_merge_hi" | jq -r '.hookSpecificOutput.permissionDecision // empty')"
-
-agy_merge_hi=$(agy_pre "$REPO" "gh pr merge 10 --squash")
-check "AGY high-stakes merge exits 0" "0" "$?"
-check "AGY high-stakes merge emits decision=force_ask" "force_ask" \
-  "$(echo "$agy_merge_hi" | jq -r '.decision')"
-
-codex_pre "$REPO" "gh pr merge 10 --squash" >/dev/null 2>&1
-check "Codex high-stakes merge denies with exit 2 (no ask support)" "2" "$?"
+check "a worktree with a space in its path has its own stamp" "true" "$(fresh "$WT")"
 
 # 11. SessionStart: silent on repos without .factory/, compact on active work order, SUPPRESSED for Orca workers!
 NO_FACT="$T/no-factory"
@@ -260,15 +201,13 @@ check "AGY SessionStart emits injectSteps" "yes" "$(echo "$agy_ss" | jq -r 'if (
 agy_ss_worker=$(jq -n --arg cwd "$REPO2" '{cwd:$cwd,hookEventName:"SessionStart",lastUserInput:"Task ID: t1\nDispatch ID: d1"}' | bash "$AGY_HOOK")
 check "AGY SessionStart suppressed for worker preamble" "{}" "$agy_ss_worker"
 
-# 12. Persisted push budget enforcement (bump without --step keeps current_step intact)
+# 12. A bump without --step keeps current_step intact (19j covers the push budget)
 bash "$GATE" advance --root "$REPO2" --step pack >/dev/null
 for _ in 1 2 3 4 5 6; do
   bash "$GATE" advance --root "$REPO2" --bump push_count >/dev/null
 done
 check "bump push_count without --step does not complete pack" "no" \
   "$(jq -r '.completed_steps | index("pack") != null | if . then "yes" else "no" end' "$REPO2/.factory/state.json")"
-claude_pre "$REPO2" "git push" >/dev/null 2>&1
-check "push blocked once persisted push budget exceeded" "2" "$?"
 
 # 12b. Validate flake re-runs are counted in state without moving the cursor
 bash "$GATE" advance --root "$REPO2" --bump flake_reruns >/dev/null
@@ -277,6 +216,12 @@ check "bump flake_reruns counts environment-flake re-runs" "2" \
   "$(jq -r '.flake_reruns // 0' "$REPO2/.factory/state.json")"
 check "bump flake_reruns keeps current_step" "pack" \
   "$(jq -r '.current_step' "$REPO2/.factory/state.json")"
+before2=$(cat "$REPO2/.factory/state.json")
+out=$(bash "$GATE" advance --root "$REPO2" --step ship --bump flake_reruns 2>&1); rc=$?
+check "a third flake re-run refuses" "1" "$rc"
+check_contains "flake refusal says why" "Factory: the flake re-run budget is used up (2 of 2 re-runs)" "$out"
+check_contains "flake refusal names the fix" "Next: stop and escalate to the user with the failing check and the evidence that it is a flake (Andon Cord)." "$out"
+check "a refused bump changes nothing, its --step included" "$before2" "$(cat "$REPO2/.factory/state.json")"
 
 # 13. Archive uniqueness (two archives same day/branch never clobber) & clean
 arch_path1=$(bash "$GATE" archive --root "$REPO2")
@@ -326,16 +271,14 @@ bash "$GATE" clean --root "$REPO3"
 bash "$GATE" init --root "$REPO3" --task "Std auto_ship check" --stakes standard --tier 2 >/dev/null
 bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
 bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
-claude_no_auto=$(claude_pre "$REPO3" "gh pr merge 1 --squash")
-check "explicit auto_ship:false forces ask on standard merge" "ask" \
-  "$(echo "$claude_no_auto" | jq -r '.hookSpecificOutput.permissionDecision // empty')"
+check "auto_ship:false in the repository forces the ask on a standard merge" "ask force_ask 2" \
+  "$(hooks "$REPO3" "\"$GATE\" merge --root \"$REPO3\"")"
 printf '{"auto_ship":true,"auto_ship_max_stakes":"low"}\n' > "$REPO3/.agents/factory.json"
 git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "cap auto_ship to low"
 bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
 bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
-claude_low_cap=$(claude_pre "$REPO3" "gh pr merge 1 --squash")
-check "auto_ship_max_stakes:low forces ask on standard merge" "ask" \
-  "$(echo "$claude_low_cap" | jq -r '.hookSpecificOutput.permissionDecision // empty')"
+check "auto_ship_max_stakes:low in the repository forces the ask on a standard merge" "ask force_ask 2" \
+  "$(hooks "$REPO3" "\"$GATE\" merge --root \"$REPO3\"")"
 git -C "$REPO3" rm -q .agents/factory.json && git -C "$REPO3" commit -q -m "cleanup config"
 
 # 14e. stamp-begin retires prior clean stamp so failed rerun cannot stay fresh
@@ -435,8 +378,11 @@ bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --m
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
 check "second CI cycle keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
-bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
-check "a third CI cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+out=$(bash "$GATE" advance --root "$REPO4" --bump ci_cycles 2>&1); rc=$?
+check "a third CI cycle refuses" "1" "$rc"
+check_contains "CI refusal says why" "Factory: the CI fix budget is used up (2 of 2 cycles)" "$out"
+check_contains "CI refusal names the fix" "Next: stop and escalate to the user with the failing CI check (Andon Cord)." "$out"
+check "a refused CI cycle is not counted" "2" "$(jq -r '.ci_cycles' "$REPO4/.factory/state.json")"
 bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 for _ in 1 2 3 4 5 6; do bash "$GATE" advance --root "$REPO4" --bump push_count >/dev/null; done
@@ -718,6 +664,47 @@ check "failed git push exits 1" "1" "$rc"
 check_contains "failed push names the fix" "Next: fix the cause shown above, then run" "$out"
 check "failed push is not counted" "1" "$(jq -r '.push_count' "$ST6")"
 git -C "$REPO6" remote set-url origin "$ORIGIN6"
+
+# 19i2. A push made without the gate is noted by status, next and session-start, until the gate pushes
+notes6() { FACTORY_TEST_OFFLINE=1 bash "$GATE" "$1" --root "$REPO6" | jq -r '.notes[]'; }
+card6() { jq -n --arg cwd "$REPO6" '{cwd:$cwd,hook_event_name:"SessionStart"}' | bash "$CLAUDE_HOOK" | jq -r '.hookSpecificOutput.additionalContext'; }
+check "no note while origin has only what the gate pushed" "" "$(notes6 status)$(notes6 next)$(card6 | grep '^Note: origin')"
+git -C "$REPO6" push -q origin feat/push
+raw6=$(git -C "$REPO6" rev-parse HEAD)
+for where6 in status next; do
+  check_contains "$where6 notes a raw push" "Note: origin/feat/push is at ${raw6:0:12}, which the gate did not push (its checks and the push count did not apply). Next: run \"$GATE\" push --root" "$(notes6 "$where6")"
+done
+check_contains "session-start notes a raw push" "Note: origin/feat/push is at ${raw6:0:12}" "$(card6)"
+push6 >/dev/null
+check "the gate's own push clears the note" "" "$(notes6 next)"
+bash "$GATE" clean --root "$REPO6"
+bash "$GATE" init --root "$REPO6" --task "Adopt" --stakes standard --tier 2 --mode local-only >/dev/null
+check "a branch that was on origin before the order is not a raw push" "" "$(notes6 next)"
+git -C "$REPO6" commit -q --allow-empty -m "raw" && git -C "$REPO6" push -q origin feat/push
+check_contains "the first raw push of an order is noted" "which the gate did not push" "$(notes6 next)"
+check_contains "in a mode that publishes nothing the note names the user" "Next: tell the user; mode is local-only, which asked for nothing to be published" "$(notes6 next)"
+jq 'del(.origin_at_start)' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+check "an order from before the notes, never pushed by the gate, is not guessed about" "" "$(notes6 next)"
+bash "$GATE" clean --root "$REPO6"
+
+# 19i3. next says what blocks the publishing step it leads to, in the words push would use
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+blocked6() { bash "$GATE" next --root "$REPO6" | jq -r '.blocked_by | if type == "array" then .[] else "not a list" end'; }
+check "blocked_by is empty before the publishing steps" "" "$(blocked6)"
+bash "$GATE" advance --root "$REPO6" --step inspect >/dev/null
+check_contains "blocked_by names a stale stamp and its fix" "Next: run validation (procedures/08-validate.md)" "$(blocked6)"
+stamp6
+check_contains "blocked_by names a missing review" "Factory: no implementation review is recorded" "$(blocked6)"
+check_contains "blocked_by names the review's fix" "Next: run \"$GATE\" brief --root" "$(blocked6)"
+review6 clean
+check "blocked_by is empty once push would run" "" "$(blocked6)"
+jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+check_contains "blocked_by names a used-up push budget" "Factory: the push budget is used up (6 of 6 pushes)" "$(blocked6)"
+bash "$GATE" advance --root "$REPO6" --step pack >/dev/null
+bash "$GATE" stamp-fail --root "$REPO6" >/dev/null
+check_contains "blocked_by also covers the publishing step under way" "Factory: the validation stamp does not match this tree" "$(blocked6)"
+check "outside a work order next has empty lists" "[] []" "$(bash "$GATE" next --root "$NO_FACT" | jq -c '.blocked_by,.notes' | tr '\n' ' ' | sed 's/ $//')"
+stamp6; review6 clean
 
 # 19j. The push budget refuses once reached
 jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
@@ -1114,6 +1101,26 @@ mkdir -p "$REPO7/.agents" && echo '{"auto_ship":false' > "$REPO7/.agents/factory
 check "status does not allow auto-ship on an unreadable config" "false" "$(field7 auto_ship_allowed)"
 check_contains "status names the unreadable config" "/pr repo/.agents/factory.json is unreadable" "$(field7 config_error)"
 rm -r "$REPO7/.agents"
+# 23b. A pull request opened without the gate is noted by status, then by next and session-start without a lookup
+next7() { bash "$GATE" next --root "$REPO7" | jq -r '.notes[]'; }
+card7() { jq -n --arg cwd "$REPO7" '{cwd:$cwd,hook_event_name:"SessionStart"}' | bash "$CLAUDE_HOOK" | jq -r '.hookSpecificOutput.additionalContext'; }
+gh7_reset; init7 --stakes standard; ready7
+check "no pull request, no note" "" "$(status7 | jq -r '.notes[]')"
+open_pr7 7 OPEN someone-else
+check "someone else's PR gets no such note" "" "$(status7 | jq -r '.notes[]')"
+open_pr7 7 OPEN me
+check_contains "status notes a PR the gate did not open" "Note: PR 7 was not opened or updated by the gate (its body and draft rules did not apply). Next: write the body to a file, then run \"$GATE\" pr --root" "$(status7 | jq -r '.notes[]')"
+check_contains "next repeats the PR note" "Note: PR 7 was not opened or updated by the gate" "$(next7)"
+check_contains "session-start repeats the PR note" "Note: PR 7 was not opened or updated by the gate" "$(card7)"
+echo "error connecting to api.github.com" > "$GH7/view_error"
+status7 >/dev/null
+check_contains "a failed lookup keeps the note" "Note: PR 7" "$(next7)"
+rm "$GH7/view_error"
+pr7 --body-file "$BODY7" >/dev/null
+check "the gate's own pr clears the note" "" "$(status7 | jq -r '.notes[]')$(next7)"
+open_pr7 8 OPEN me; status7 >/dev/null; open_pr7 8 CLOSED me; status7 >/dev/null
+check "a raw PR that was closed again is not noted" "" "$(next7)"
+gh7_reset
 GH_REPO=other/repo status7 >/dev/null
 check "status ignores GH_REPO" "unset" "$(cat "$GH7/repo_env")"
 git -C "$REPO7" remote rename origin gone7 && git -C "$REPO7" remote remove gone7
@@ -1373,6 +1380,35 @@ pr9 '.state="MERGED" | .baseRefName="release"'
 refuses9 "a PR merged into another base, its branch gone" "Next: ask the user whether PR 5 at $head9 belongs in release"
 git -C "$REPO9" checkout -q -b feat/merge && git -C "$REPO9" branch -q -D feat/other9
 
+# 24h3. A merge made without the gate is noted at archive; the gate's own merge is not
+archive9() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" archive --root "$REPO9" 2>"$T/archive.err"; }
+order9
+dest=$(archive9)
+check "an open PR gives no merge note" "" "$(cat "$T/archive.err")$(grep '^Note:' "$dest")"
+pr9 '.state="MERGED"'
+dest=$(archive9); rc=$?
+rawnote9="Note: PR 5 merged at ${head9:0:12} without the gate's merge (its checks and approval ask did not apply). Next: nothing to undo here; mention it in the report and in /kaizen."
+check "archive still succeeds after a raw merge" "0 yes" "$rc $([ -s "$dest" ] && echo yes || echo no)"
+check "archive prints the raw merge note" "$rawnote9" "$(cat "$T/archive.err")"
+check "the archive file keeps the raw merge note" "$rawnote9" "$(grep '^Note:' "$dest")"
+pr9 '.state="MERGED" | .headRefOid="0123456789abcdef0123456789abcdef01234567"'
+archive9 >/dev/null
+check "an older merged PR of the same branch name is not taken for this order's" "" "$(cat "$T/archive.err")"
+jq '.pr_number = 5' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
+archive9 >/dev/null
+check_contains "the order's recorded PR counts at any commit" "Note: PR 5 merged at 0123456789ab without the gate's merge" "$(cat "$T/archive.err")"
+echo "HTTP 502" > "$GH7/view_error"
+dest=$(archive9); rc=$?
+check "archive does not need the lookup" "0 yes" "$rc $([ -s "$dest" ] && echo yes || echo no)"
+check_contains "a failed lookup is said, not hidden" "Note: could not check how PR 5 was merged (HTTP 502). Next: check it on GitHub." "$(cat "$T/archive.err")"
+order9; pr9 '.state="MERGED"'
+out=$(merge9); rc=$?
+check "merge closes an order whose PR was merged without it" "0 no" "$rc $([ -e "$REPO9/.factory" ] && echo yes || echo no)"
+check_contains "and says the merge was not its own" "$rawnote9" "$out"
+order9
+out=$(merge9)
+check_not_contains "the gate's own merge gets no such note" "without the gate's merge" "$out"
+
 # 24i. The hook asks before the gate's own merge when a person has to approve it
 # A guard rail for ordinary invocations: when it cannot tell, it asks. Runs each command through all three shims.
 AUTO9="$T/auto repo"; HIGH9="$T/high repo"
@@ -1382,16 +1418,10 @@ for r in "$AUTO9" "$HIGH9"; do
 done
 bash "$GATE" init --root "$AUTO9" --task "Auto" --stakes standard --tier 2 >/dev/null
 bash "$GATE" init --root "$HIGH9" --task "High" --stakes high --tier 4 >/dev/null
-hooks9() {
-  local HOME="$GH7/home" claude
-  claude_pre "$T" "$1" 2>/dev/null > "$T/claude.out" &
-  agy_pre "$T" "$1" 2>/dev/null > "$T/agy.out" &
-  { codex_pre "$T" "$1" >/dev/null 2>&1; echo $? > "$T/codex.out"; } &
-  wait
-  claude=$(jq -r '.hookSpecificOutput.permissionDecision // empty' "$T/claude.out")
-  echo "${claude:-allow} $(jq -r '.decision' "$T/agy.out") $(cat "$T/codex.out")"
-}
+hooks9() { HOME="$GH7/home" hooks "$T" "$1"; }
 asks9() { check "asks: $1" "ask force_ask 2" "$(hooks9 "$2")"; }
+# TEMPORARY, with section 24k: decision $3 for raw merge command $4 run from directory $2.
+rawmerge9() { check "raw merge, $1: $4" "$3" "$(HOME="$GH7/home" hooks "$2" "$4")"; }
 passes9() { check "does not ask: $1" "allow allow 0" "$(hooks9 "$2")"; }
 rm -f "$GH7/home/.agents/factory.json"
 
@@ -1432,7 +1462,7 @@ asks9 "stakes above the auto_ship cap" "\"$GATE\" merge --root \"$AUTO9\""
 echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
 asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
 bash "$GATE" stamp-begin --root "$AUTO9" >/dev/null && bash "$GATE" stamp-clean --root "$AUTO9" >/dev/null
-asks9 "a raw gh pr merge under an unreadable config" "cd \"$AUTO9\" && gh pr merge 5"
+rawmerge9 "an unreadable config" "$AUTO9" "ask force_ask 2" "gh pr merge 5"
 rm "$GH7/home/.agents/factory.json"
 jq '.mode = "no-auto-ship"' "$AUTO9/.factory/state.json" > "$T/auto.json" && mv "$T/auto.json" "$AUTO9/.factory/state.json"
 asks9 "no-auto-ship mode" "\"$GATE\" merge --root \"$AUTO9\""
@@ -1440,6 +1470,42 @@ echo '{broken' > "$AUTO9/.factory/state.json"
 asks9 "an unreadable order" "\"$GATE\" merge --root \"$AUTO9\""
 out=$(codex_pre "$T" "\"$GATE\" merge --root \"$HIGH9\"" 2>&1)
 check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
+
+# 24k. TEMPORARY, pending the owner's decision: raw merges that a person had to approve before the hook
+# shrink still ask. To drop it, delete this section, rawmerge9, raw_merge_reason and its line in cmd_check_cmd.
+RAW9="$T/raw repo"
+git init -q -b main "$RAW9"
+git -C "$RAW9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
+bash "$GATE" init --root "$RAW9" --task "Raw" --stakes standard --tier 2 >/dev/null
+rawmerge9 "stale stamp" "$RAW9" "ask force_ask 2" "gh pr merge 5 --squash"
+bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
+bash "$GATE" stamp-begin --root "$HIGH9" >/dev/null && bash "$GATE" stamp-clean --root "$HIGH9" >/dev/null
+rawmerge9 "an order that may auto-ship" "$RAW9" "allow allow 0" "gh pr merge 5 --squash"
+rawmerge9 "high stakes" "$HIGH9" "ask force_ask 2" "gh pr merge 5 --squash"
+for c in '{"auto_ship":false}' '{"auto_ship_max_stakes":"low"}'; do
+  echo "$c" > "$GH7/home/.agents/factory.json"
+  rawmerge9 "config $c" "$RAW9" "ask force_ask 2" "gh pr merge 5"
+done
+rm "$GH7/home/.agents/factory.json"
+# Without a work order Codex, which cannot ask, lets it through, as before.
+while IFS= read -r c; do
+  rawmerge9 "no work order" "$NO_FACT" "ask force_ask 0" "$c"
+done < <(printf '%s\n' 'gh pr merge 5 --squash' 'gh pr merge' '"gh" pr '"'merge'"' 5' '/usr/local/bin/gh pr merge 5' \
+  'GH_TOKEN="a b" gh pr merge 5' 'gh -R o/r pr merge 5' 'gh pr -R o/r merge 5' 'yes | gh pr merge 5' \
+  'git push&&gh pr merge 5' 'for n in 1 2; do gh pr merge $n; done' 'out=$(gh pr merge 5 2>&1)' \
+  'gh api -X PUT repos/o/r/pulls/5/merge' 'gh api "repos/o/r/pulls/$N/merge" --method PUT')
+rawmerge9 "no work order" "$NO_FACT" "ask force_ask 0" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
+rawmerge9 "cd into a high-stakes order" "$RAW9" "ask force_ask 2" "cd \"$HIGH9\" && gh pr merge 5"
+rawmerge9 "a relative cd" "$RAW9" "ask force_ask 2" "cd .. && cd 'high repo' && gh pr merge 5"
+rawmerge9 "an escaped cd" "$RAW9" "ask force_ask 2" "cd ../high\\ repo; gh pr merge 5"
+rawmerge9 "cd out of the order" "$RAW9" "ask force_ask 0" "cd \"$NO_FACT\" && gh pr merge 5"
+rawmerge9 "cd through a variable" "$RAW9" "ask force_ask 0" 'cd "$DIR" && gh pr merge 5'
+for c in 'git commit -m "docs: explain gh pr merge"' 'gh pr view 5 --json mergeable' 'gh pr list --search merge' \
+  'gh api repos/o/r/pulls/5' 'git merge main' 'gh pr view 5 && git merge main' 'grep -rn "gh pr merge" docs'; do
+  rawmerge9 "not a merge" "$NO_FACT" "allow allow 0" "$c"
+done
+out=$(codex_pre "$HIGH9" "gh pr merge 5" 2>&1)
+check_contains "the raw merge ask names the next step" "Next: use the gate's merge command for a work order; otherwise approve it, or have the user run the command in their own terminal" "$out"
 
 # 24j. GIT_DIR and GIT_WORK_TREE cannot point a gate command at another repository than --root
 got=$(GIT_DIR="$HIGH9/.git" GIT_WORK_TREE="$HIGH9" FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO9" --json | jq -r .root)

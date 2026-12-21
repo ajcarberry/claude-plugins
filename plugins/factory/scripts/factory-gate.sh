@@ -228,6 +228,9 @@ cmd_init() {
     tier="4"
   fi
   route=$(route_for_tier_and_mode "$tier" "$mode")
+  # An adopted branch is on origin already: only what lands there later can be a push that skipped the gate.
+  local origin_at_start
+  origin_at_start=$(git -C "$root" rev-parse --verify -q "refs/remotes/origin/$branch") || origin_at_start=""
 
   local tmp="$state_file.tmp.$$"
   jq -n \
@@ -238,6 +241,7 @@ cmd_init() {
     --arg base "$base" \
     --arg mode "$mode" \
     --arg now "$now" \
+    --arg origin_at_start "$origin_at_start" \
     --argjson tier "$tier" \
     --argjson route "$route" \
     '{
@@ -260,6 +264,7 @@ cmd_init() {
       max_ci_cycles: 2,
       max_pushes: 6,
       reviews: [],
+      origin_at_start: $origin_at_start,
       created_at: $now,
       updated_at: $now
     }' > "$tmp"
@@ -326,6 +331,17 @@ cmd_advance() {
     echo "Note: review cycles are counted from record-review, so --bump review_cycles was ignored. Next: nothing to do; the gate counted this pass when it was recorded." >&2
     bump=""
   fi
+  local used max
+  case "$bump" in
+    ci_cycles)
+      used=$(jq -r '.ci_cycles // 0' "$state_file"); max=$(jq -r '.max_ci_cycles // 2' "$state_file")
+      [ "$used" -lt "$max" ] || refuse "the CI fix budget is used up ($used of $max cycles)" \
+        "stop and escalate to the user with the failing CI check (Andon Cord)" ;;
+    flake_reruns)
+      used=$(jq -r '.flake_reruns // 0' "$state_file"); max=2
+      [ "$used" -lt "$max" ] || refuse "the flake re-run budget is used up ($used of $max re-runs)" \
+        "stop and escalate to the user with the failing check and the evidence that it is a flake (Andon Cord)" ;;
+  esac
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
   jq --arg step "$step" --arg bump "$bump" --arg now "$now" '
@@ -343,6 +359,43 @@ cmd_advance() {
   cat "$state_file"
 }
 
+# Prints one line for each publishing step of the order that was done without the gate. Notes, never
+# refusals: raw git and gh commands are not policed. Reads local state only, so it is fit for a hook.
+skipped_gate_notes() {
+  local root="$1" state_file="$2" branch mode tip expected pr push_next pr_next
+  branch=$(jq -r '.branch // ""' "$state_file")
+  mode=$(jq -r '.mode // "full"' "$state_file")
+  push_next="run \"$GATE_SELF\" push --root \"$root\""
+  pr_next="write the body to a file, then run \"$GATE_SELF\" pr --root \"$root\" --body-file '<file>'"
+  case "$mode" in
+    local-only|plan-only) push_next="tell the user; mode is $mode, which asked for nothing to be published"; pr_next="$push_next" ;;
+  esac
+  # The base branch moves on origin without any push of ours. Orders without origin_at_start predate it.
+  tip=$(git -C "$root" rev-parse --verify -q "refs/remotes/origin/$branch") || tip=""
+  expected=$(jq -r '.last_pushed // .origin_at_start // "unknown"' "$state_file")
+  if [ -n "$tip" ] && [ "$expected" != "unknown" ] && [ "$tip" != "$expected" ] && [ "$branch" != "$(jq -r '.base // ""' "$state_file")" ]; then
+    echo "Note: origin/$branch is at ${tip:0:12}, which the gate did not push (its checks and the push count did not apply). Next: $push_next."
+  fi
+  pr=$(jq -r '.unrecorded_pr // ""' "$state_file")
+  [ -z "$pr" ] || echo "Note: PR $pr was not opened or updated by the gate (its body and draft rules did not apply). Next: $pr_next."
+}
+
+# Prints what the gate would refuse at the publishing step that is under way or comes next ($3), or nothing.
+publish_blockers() {
+  local root="$1" state_file="$2" step="$3" out used max
+  case "$step" in
+    pack) step=push ;;
+    ship) step=merge ;;
+    *) return 0 ;;
+  esac
+  out=$(require_publishable "$root" "$state_file" "$step" "\"$GATE_SELF\" $step --root \"$root\"" 2>&1) || printf '%s\n' "$out"
+  used=$(jq -r '.push_count // 0' "$state_file")
+  max=$(jq -r '.max_pushes // 6' "$state_file")
+  if [ "$step" = "push" ] && [ "$used" -ge "$max" ]; then
+    echo "Factory: the push budget is used up ($used of $max pushes). Next: stop and escalate to the user (Andon Cord)."
+  fi
+}
+
 cmd_next() {
   require_jq
   local root_arg="$PWD"
@@ -356,10 +409,16 @@ cmd_next() {
   root=$(resolve_root "$root_arg")
   state_file="$root/.factory/state.json"
   if [ ! -f "$state_file" ]; then
-    jq -n '{has_work_order:false,current_step:null,next_step:"order",procedure:"procedures/01-order.md"}'
+    jq -n '{has_work_order:false,current_step:null,next_step:"order",procedure:"procedures/01-order.md",blocked_by:[],notes:[]}'
     exit 0
   fi
-  jq '
+  local notes step blockers
+  notes=$(skipped_gate_notes "$root" "$state_file")
+  # The publishing step under way, or else the one that comes next.
+  step=$(jq -r '.current_step as $c | if $c == "pack" or $c == "ship" then $c else .route as $r | ($r | index($c)) as $i | if $i == null then "" else ($r[$i + 1] // "") end end' "$state_file")
+  blockers=$(publish_blockers "$root" "$state_file" "$step")
+  jq --arg notes "$notes" --arg blockers "$blockers" '
+    def lines: split("\n") | map(select(. != ""));
     .current_step as $cur |
     .route as $r |
     ($r | index($cur)) as $idx |
@@ -378,7 +437,9 @@ cmd_next() {
       budgets_ok: (.review_cycles <= .max_review_cycles and .ci_cycles <= .max_ci_cycles and .push_count <= .max_pushes),
       review_cycles: .review_cycles,
       ci_cycles: .ci_cycles,
-      push_count: .push_count
+      push_count: .push_count,
+      blocked_by: ($blockers | lines),
+      notes: ($notes | lines)
     }
   ' "$state_file"
 }
@@ -452,8 +513,19 @@ cmd_status() {
     fi
   fi
 
-  local state_json='null' stakes="standard" mode="full" auto_ship_allowed="false"
+  local state_json='null' stakes="standard" mode="full" auto_ship_allowed="false" notes=""
   if [ -f "$state_file" ]; then
+    # Kept in the traveler, so that next and session-start can repeat the note without asking GitHub.
+    if [ -z "$pr_error" ] && [ "$branch" = "$(jq -r '.branch // ""' "$state_file")" ]; then
+      local raw_pr tmp="$state_file.tmp.$$"
+      raw_pr=$(printf '%s' "$pr_json" | jq --arg me "$gh_user" --slurpfile st "$state_file" \
+        'if . != null and .state == "OPEN" and .author.login == $me and .number != $st[0].pr_number then .number else null end')
+      if [ "$raw_pr" != "$(jq '.unrecorded_pr' "$state_file")" ]; then
+        jq --argjson pr "$raw_pr" '.unrecorded_pr = $pr' "$state_file" > "$tmp"
+        mv "$tmp" "$state_file"
+      fi
+    fi
+    notes=$(skipped_gate_notes "$root" "$state_file")
     state_json=$(cat "$state_file")
     stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
     mode=$(jq -r '.mode // "full"' "$state_file")
@@ -476,6 +548,7 @@ cmd_status() {
     --argjson state "$state_json" \
     --argjson config "$cfg" \
     --arg bad_config "$bad_config" \
+    --arg notes "$notes" \
     '{
       root: $root,
       branch: $branch,
@@ -494,7 +567,8 @@ cmd_status() {
       pr_closed_or_merged: (if $pr != null then ($pr.state == "MERGED" or $pr.state == "CLOSED") else false end),
       state: $state,
       config: $config,
-      config_error: (if $bad_config != "" then "\($bad_config) is unreadable; ask the user to repair or remove it" else null end)
+      config_error: (if $bad_config != "" then "\($bad_config) is unreadable; ask the user to repair or remove it" else null end),
+      notes: ($notes | split("\n") | map(select(. != "")))
     }'
 }
 
@@ -979,13 +1053,14 @@ cmd_pr() {
   fi
 
   local tmp="$state_file.tmp.$$"
-  jq --argjson number "$number" --arg now "$(iso_now)" '.pr_number = $number | .updated_at = $now' \
+  jq --argjson number "$number" --arg now "$(iso_now)" '.pr_number = $number | .unrecorded_pr = null | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
   echo "$done_line"
 }
 
-# Records the pull request and how its merge went ($2 = started, rejected, queued or merged).
+# Records the pull request and how its merge went ($2 = started, rejected, queued,
+# merged, or outside when it was merged without this command).
 record_merge() {
   local state_file="$1" tmp="$1.tmp.$$"
   jq --arg result "$2" --argjson number "$3" --arg method "$4" --arg head "$5" --arg now "$(iso_now)" \
@@ -1013,8 +1088,9 @@ require_order_pr() {
 }
 
 # Archives and removes the order once GitHub reports its pull request $3 merged at commit $5.
+# $7 is how it merged: merged or outside.
 close_merged_order() {
-  local root="$1" state_file="$2" pr_json="$3" method="$4" expected="$5" again="$6" number merged_head base pr_base dest
+  local root="$1" state_file="$2" pr_json="$3" method="$4" expected="$5" again="$6" result="$7" number merged_head base pr_base dest
   require_order_pr "$pr_json" "$(jq -r '.branch' "$state_file")" "$root" "$again"
   number=$(printf '%s' "$pr_json" | jq -r '.number')
   merged_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid')
@@ -1026,7 +1102,7 @@ close_merged_order() {
     "ask the user whether PR $number at $merged_head belongs in $pr_base and holds all the work; if so, run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
   [ -n "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the local branch $(jq -r '.branch' "$state_file") is gone (it may have held later commits)" \
     "ask the user to confirm that PR $number at $merged_head holds all the work, then run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
-  record_merge "$state_file" merged "$number" "$method" "$merged_head"
+  record_merge "$state_file" "$result" "$number" "$method" "$merged_head"
   dest=$(cmd_archive --root "$root")
   [ -s "$dest" ] || refuse "the archive of the work order was not written (.factory/ was kept)" "fix the cause shown above, then run $again"
   cmd_clean --root "$root"
@@ -1067,7 +1143,10 @@ cmd_merge() {
     local expected
     # Only the branch shows where the work ended: a recorded commit may be older than what was lost with it.
     expected=$(git -C "$root" rev-parse --verify -q "refs/heads/$branch") || expected=""
-    close_merged_order "$root" "$state_file" "$pr_json" "" "$expected" "$again"
+    # A merge this command started or queued is its own. Any other was made without its checks.
+    local result=outside
+    case "$(jq -r '.merge.result // ""' "$state_file")" in started|queued|merged) result=merged ;; esac
+    close_merged_order "$root" "$state_file" "$pr_json" "" "$expected" "$again" "$result"
     return 0
   fi
 
@@ -1172,7 +1251,7 @@ cmd_merge() {
   }
   state=$(printf '%s' "$pr_json" | jq -r '.state // ""')
   if [ "$state" = "MERGED" ]; then
-    close_merged_order "$root" "$state_file" "$pr_json" "$method" "$head" "$again"
+    close_merged_order "$root" "$state_file" "$pr_json" "$method" "$head" "$again" merged
   elif [ "$failed" = "true" ]; then
     record_merge "$state_file" rejected "$number" "$method" "$head"
     refuse "GitHub did not merge PR $number (its message is above)" "fix that, then run $again$readied"
@@ -1236,98 +1315,59 @@ merge_approval_reason() {
   fi
 }
 
-parse_cmd_actions() {
-  local cwd="$1" cmd="$2"
-  python3 -c '
-import json, os, shlex, sys
+# TEMPORARY, pending the owner's decision. The hook does not police raw git and gh commands, with this one
+# exception: a raw merge that the hook stopped before it was reduced to the ask above still needs a person.
+# Prints why command $2, run from directory $1, does, or nothing. It matches loosely, like the ask above.
+# To drop it: delete this function, its line in cmd_check_cmd, and section 24k of the tests.
+raw_merge_reason() {
+  local dir="$1" cmd="$2" harness="$3" flat rest="$2" target root state_file stakes bad_config why=""
+  [[ "$cmd" == *gh*merge* ]] || return 0
+  # Where a command can start: at a separator, after a shell word, or after a variable assignment.
+  local at='(^|[;&|({`!]|(^|[[:space:]])(command|env|sudo|exec|time|then|do|else)[[:space:]]|[A-Za-z_][A-Za-z0-9_]*=[^;&|]*[[:space:]])[[:space:]]*([^;&|]*/)?gh[[:space:]]+'
+  local continued=$'\\\n'
+  local flags='(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*'
+  local pr_merge="$at${flags}pr[[:space:]]+${flags}merge([^A-Za-z0-9_-]|\$)"
+  local api_merge="$at${flags}api[[:space:]][^;|]*/pulls/[^;|]*/merge([^A-Za-z0-9_-]|\$)"
+  flat=${cmd//"$continued"/ }
+  flat=$(printf '%s' "$flat" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '; ')
+  [[ "$flat" =~ $pr_merge || "$flat" =~ $api_merge ]] || return 0
 
-cwd, cmd = sys.argv[1], sys.argv[2]
-
-def split_segments(s):
-    lex = shlex.shlex(s, posix=True)
-    lex.whitespace_split = False
-    lex.commenters = "#"
-    lex.wordchars += "/.-_:=~@+%^{}[]$*,?"
-    try:
-        tokens = list(lex)
-    except ValueError:
-        return [s.split()]
-    segs, cur = [], []
-    i = 0
-    while i < len(tokens):
-        t = tokens[i]
-        if t in (";", "\n"):
-            if cur: segs.append(cur); cur = []
-        elif t in ("&", "|"):
-            if i + 1 < len(tokens) and tokens[i+1] == t:
-                i += 1
-            if cur: segs.append(cur); cur = []
-        else:
-            cur.append(t)
-        i += 1
-    if cur: segs.append(cur)
-    return segs
-
-def resolve_dir(base, target):
-    if not target:
-        return base
-    target = os.path.expanduser(target)
-    if os.path.isabs(target):
-        return target
-    return os.path.normpath(os.path.join(base, target))
-
-cur_dir = cwd
-actions = []
-
-for seg in split_segments(cmd):
-    if not seg:
-        continue
-    idx = 0
-    while idx < len(seg) and "=" in seg[idx] and not seg[idx].startswith("-"):
-        idx += 1
-    seg = seg[idx:]
-    if not seg:
-        continue
-    prog = os.path.basename(seg[0])
-    if prog == "cd" and len(seg) >= 2:
-        cur_dir = resolve_dir(cur_dir, seg[1])
-        continue
-    if prog == "git":
-        tdir = cur_dir
-        i = 1
-        sub = None
-        while i < len(seg):
-            a = seg[i]
-            if a == "-C" and i + 1 < len(seg):
-                tdir = resolve_dir(cur_dir, seg[i+1])
-                i += 2
-            elif a in ("-c", "--git-dir", "--work-tree", "--namespace", "--super-prefix") and i + 1 < len(seg):
-                i += 2
-            elif a.startswith("-"):
-                i += 1
-            else:
-                sub = a
-                break
-        if sub == "push":
-            actions.append({"kind": "push", "target_dir": tdir})
-    elif prog == "gh":
-        rest = seg[1:]
-        if len(rest) >= 2 and rest[0] == "pr":
-            if rest[1] in ("create", "ready"):
-                actions.append({"kind": "pr", "target_dir": cur_dir})
-            elif rest[1] == "merge":
-                actions.append({"kind": "merge", "target_dir": cur_dir})
-        elif len(rest) >= 1 and rest[0] == "api":
-            joined = " ".join(rest[1:])
-            if "/pulls/" in joined and "/merge" in joined:
-                actions.append({"kind": "merge", "target_dir": cur_dir})
-            elif "/pulls" in joined and ("-X POST" in joined or "--method POST" in joined):
-                actions.append({"kind": "pr", "target_dir": cur_dir})
-
-print(json.dumps(actions))
-' "$cwd" "$cmd"
+  # The hook's directory, then each one the command changes to: any of them may be where it merges.
+  local cd_to='(^|[^A-Za-z0-9_./-])cd[[:space:]]+(--[[:space:]]+)?("([^"]*)"|'"'([^']*)'"'|(([^[:space:];&|)\\]|\\.)+))'
+  while :; do
+    root=$(resolve_root "$dir")
+    state_file="$root/.factory/state.json"
+    if [ ! -f "$state_file" ]; then
+      # Codex cannot ask, and has always let this through.
+      [ "$harness" = "codex" ] || why="no work order at $root"
+    else
+      stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
+      bad_config=$(unreadable_config "$root")
+      if ! check_stamp_fresh "$root"; then
+        why="the validation stamp at $root is stale"
+      elif [ -n "$bad_config" ]; then
+        why="$bad_config is unreadable"
+      elif ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
+        why="stakes ${stakes:-unknown}, or auto_ship is off"
+      fi
+    fi
+    if [ -n "$why" ]; then
+      echo "Factory: this raw merge needs a person's approval ($why). Next: use the gate's merge command for a work order; otherwise approve it, or have the user run the command in their own terminal."
+      return 0
+    fi
+    [[ "$rest" =~ $cd_to ]] || return 0
+    target="${BASH_REMATCH[4]}${BASH_REMATCH[5]}${BASH_REMATCH[6]//\\/}"
+    rest="${rest#*"${BASH_REMATCH[0]}"}"
+    case "$target" in
+      /*) dir="$target" ;;
+      "~"*) dir="$HOME${target#"~"}" ;;
+      *) dir="$dir/$target" ;;
+    esac
+  done
 }
 
+# The hook's verdict on a shell command: allow, or ask before a merge that a person has to approve.
+# It never denies. push, pr and merge check what they publish themselves.
 cmd_check_cmd() {
   require_jq
   local cwd="$PWD" cmd="" harness="claude"
@@ -1345,77 +1385,10 @@ cmd_check_cmd() {
     exit 0
   fi
 
-  local verdict='{"decision":"allow","reason":""}' approval
-  approval=$(merge_approval_reason "$cmd") || approval="Factory: this merge may need a person's approval (the hook could not read the command). Next: approve it, or have the user run the command in their own terminal."
-  [ -z "$approval" ] || verdict=$(jq -n --arg r "$approval" '{decision:"ask",reason:$r}')
-
-  local actions_json count
-  actions_json=$(parse_cmd_actions "$cwd" "$cmd") || { [ -n "$approval" ] && actions_json='[]'; }
-  count=$(printf '%s' "$actions_json" | jq 'length')
-  if [ "$count" -eq 0 ]; then
-    printf '%s\n' "$verdict"
-    exit 0
-  fi
-
-  local i=0
-  while [ "$i" -lt "$count" ]; do
-    local kind tdir root state_file
-    kind=$(printf '%s' "$actions_json" | jq -r ".[$i].kind")
-    tdir=$(printf '%s' "$actions_json" | jq -r ".[$i].target_dir")
-    root=$(resolve_root "$tdir")
-    state_file="$root/.factory/state.json"
-
-    if [ "$kind" = "push" ] || [ "$kind" = "pr" ]; then
-      if [ -f "$state_file" ]; then
-        if ! check_stamp_fresh "$root"; then
-          jq -n --arg r "Factory gate: current tree/branch does not match a fresh validation stamp (or working tree is dirty). Run /validate on a clean tree before pushing or opening a PR." \
-            '{decision:"deny",reason:$r}'
-          exit 0
-        fi
-        if [ "$kind" = "push" ]; then
-          local pushes max_pushes
-          pushes=$(jq -r '.push_count // 0' "$state_file")
-          max_pushes=$(jq -r '.max_pushes // 6' "$state_file")
-          if [ "$pushes" -ge "$max_pushes" ]; then
-            jq -n --arg r "Factory gate: push budget ($pushes/$max_pushes) exceeded for this work order. Escalate to the user before pushing again." \
-              '{decision:"deny",reason:$r}'
-            exit 0
-          fi
-        fi
-      fi
-    elif [ "$kind" = "merge" ]; then
-      if [ -f "$state_file" ]; then
-        if ! check_stamp_fresh "$root"; then
-          jq -n --arg r "Factory gate: cannot merge without a fresh validation stamp matching current HEAD and branch on a clean tree. Run /validate first." \
-            '{decision:"deny",reason:$r}'
-          exit 0
-        fi
-        local stakes cfg bad_config
-        bad_config=$(unreadable_config "$root")
-        if [ -n "$bad_config" ]; then
-          jq -n --arg r "Factory gate: merge requires explicit human confirmation ($bad_config is unreadable)." \
-            '{decision:"ask",reason:$r}'
-          exit 0
-        fi
-        stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
-        cfg=$(load_config_json "$root")
-        if ! can_auto_ship "$stakes" "$cfg"; then
-          jq -n --arg r "Factory gate: merge requires explicit human confirmation (stakes=$stakes)." \
-            '{decision:"ask",reason:$r}'
-          exit 0
-        fi
-      else
-        if [ "$harness" != "codex" ]; then
-          jq -n --arg r "Factory gate: confirm PR merge outside an active work order." \
-            '{decision:"ask",reason:$r}'
-          exit 0
-        fi
-      fi
-    fi
-    i=$((i + 1))
-  done
-
-  printf '%s\n' "$verdict"
+  local approval unread="Factory: this merge may need a person's approval (the hook could not read the command). Next: approve it, or have the user run the command in their own terminal."
+  approval=$(merge_approval_reason "$cmd") || approval="$unread"
+  [ -n "$approval" ] || approval=$(raw_merge_reason "$cwd" "$cmd" "$harness") || approval="$unread"
+  jq -n --arg r "$approval" '{decision: (if $r == "" then "allow" else "ask" end), reason: $r}'
 }
 
 cmd_session_start() {
@@ -1476,9 +1449,35 @@ cmd_session_start() {
   if [ -n "$warnings" ]; then
     printf '%b' "$warnings"
   fi
+  skipped_gate_notes "$root" "$state_file"
   if [ -n "$log_tail" ]; then
     printf 'Recent log:\n%s\n' "$log_tail"
   fi
+}
+
+# Prints a note when the order's pull request merged without the gate's merge command, or nothing.
+outside_merge_note() {
+  local root="$1" state_file="$2" result number="" recorded branch pr_json merged_head
+  result=$(jq -r '.merge.result // ""' "$state_file")
+  branch=$(jq -r '.branch // ""' "$state_file")
+  case "$result" in
+    started|queued|merged) return 0 ;;
+    outside)
+      number=$(jq -r '.merge.pr' "$state_file")
+      merged_head=$(jq -r '.merge.head' "$state_file") ;;
+    *)
+      recorded=$(jq -r '.pr_number // ""' "$state_file")
+      if ! pr_json=$(lookup_branch_pr "$root" "${recorded:-$branch}"); then
+        [ -z "$recorded" ] || echo "Note: could not check how PR $recorded was merged ($(printf '%s' "$pr_json" | tr '\n' ' ')). Next: check it on GitHub."
+        return 0
+      fi
+      [ "$(printf '%s' "$pr_json" | jq -r '.state // ""')" = "MERGED" ] || return 0
+      number=$(printf '%s' "$pr_json" | jq -r '.number')
+      merged_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid // ""')
+      # Found by branch name only, it may be an older pull request of a reused name.
+      [ -n "$recorded" ] || [ "$merged_head" = "$(git -C "$root" rev-parse --verify -q "refs/heads/$branch")" ] || return 0 ;;
+  esac
+  echo "Note: PR $number merged at ${merged_head:0:12} without the gate's merge (its checks and approval ask did not apply). Next: nothing to undo here; mention it in the report and in /kaizen."
 }
 
 cmd_archive() {
@@ -1516,8 +1515,16 @@ cmd_archive() {
     suffix=$((suffix + 1))
   done
 
+  local note=""
+  if [ -f "$root/.factory/state.json" ]; then
+    # Never let a note stop the archive.
+    note=$(outside_merge_note "$root" "$root/.factory/state.json" 2>/dev/null) || note=""
+  fi
+  [ -z "$note" ] || printf '%s\n' "$note" >&2
+
   {
     printf '# Work Order Archive (%s)\n\n' "$(iso_now)"
+    [ -z "$note" ] || printf '## Notes\n\n%s\n\n' "$note"
     if [ -f "$root/.factory/state.json" ]; then
       printf '## State\n\n```json\n'
       cat "$root/.factory/state.json"

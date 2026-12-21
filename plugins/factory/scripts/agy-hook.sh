@@ -38,9 +38,6 @@ case "$DECISION" in
   ask)
     jq -n --arg r "$REASON" '{decision:"force_ask",reason:$r}'
     ;;
-  deny)
-    jq -n --arg r "$REASON" '{decision:"deny",reason:$r}'
-    ;;
   *)
     jq -n '{decision:"allow"}'
     ;;
