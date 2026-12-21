@@ -773,6 +773,7 @@ printf '## Summary\n\n- x\n\n## Validation\n\nok\n\n## Inspection\n\nclean\n' > 
 GH7="$T/gh7"
 mkdir -p "$GH7/bin" "$GH7/home"
 printf '%s\n' '#!/bin/bash' \
+  'echo "${GH_REPO-unset}" > "$GH7/repo_env"' \
   'case "$1 $2" in' \
   '  "api user") [ -s "$GH7/user" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }; cat "$GH7/user" ;;' \
   '  "pr view") [ ! -s "$GH7/view_error" ] || { cat "$GH7/view_error" >&2; exit 1; }' \
@@ -841,7 +842,7 @@ for s in Summary Validation Inspection; do
 done
 printf 'See ## Summary, ## Validation and ## Inspection\n### Summary\n' > "$T7/partial.md"
 refuses7 "sections named but not headings" "Next: add ## Summary, ## Validation, ## Inspection to" --title "T" --body-file "$T7/partial.md"
-refuses7 "no title for a new PR" "with --title" --body-file "$BODY7"
+refuses7 "no title for a new PR" "--title '<title>'" --body-file "$BODY7"
 
 # 21e. Someone else's PR, and lookups that fail, are never treated as "no PR" or "mine"
 open_pr7 7 OPEN someone-else
@@ -897,6 +898,29 @@ gh7_reset
 init7 --stakes high; ready7
 pr7 --title "T" --body-file "$BODY7" >/dev/null
 check_contains "high stakes opens a draft" "[--draft]" "$(gh7_log)"
+gh7_reset
+mkdir -p "$GH7/home/.agents" && echo '{"auto_ship":false}' > "$GH7/home/.agents/factory.json"
+bash "$GATE" clean --root "$REPO7"  # a new order would keep the high stakes floor
+init7 --stakes standard; ready7
+pr7 --title "T" --body-file "$BODY7" >/dev/null
+check_contains "auto_ship false in config opens a draft" "[--draft]" "$(gh7_log)"
+rm -f "$GH7/home/.agents/factory.json"
+
+# 21k. The command a refusal prints runs as printed, whatever the title holds
+gh7_reset
+bash "$GATE" stamp-fail --root "$REPO7"
+out=$(cd "$T" && pr7 --title "It's \"x\" & \$y" --body-file "pr body.md")
+next7=$(printf '%s' "$out" | sed 's/.*, then run //; s/\.$//')
+stamp7
+case "$next7" in
+  "\"$GATE\" pr "*) (cd "$T" && HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash -c "$next7" >/dev/null 2>&1) ;;
+esac
+check "printed pr command repeats the call" "[pr][create][--base][main][--title][It's \"x\" & \$y][--body-file][$BODY7]" "$(gh7_log)"
+
+# 21l. GH_REPO in the environment does not redirect pr away from --root's repository
+gh7_reset
+GH_REPO=other/repo pr7 --title "T" --body-file "$BODY7" >/dev/null
+check "pr ignores GH_REPO" "unset" "$(cat "$GH7/repo_env" 2>/dev/null)"
 
 echo "---"
 echo "Passed: $pass  Failed: $fail"

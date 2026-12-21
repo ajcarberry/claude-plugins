@@ -19,6 +19,11 @@ refuse() {
   exit 1
 }
 
+# Quotes one argument for a command printed in a Next: line.
+shell_quote() {
+  printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")"
+}
+
 require_jq() {
   command -v jq >/dev/null 2>&1 || { echo "factory-gate: jq is required" >&2; exit 1; }
 }
@@ -806,7 +811,10 @@ cmd_pr() {
   [ -f "$state_file" ] || refuse "no active work order in $root (pr applies a work order's checks)" \
     "open the pull request with gh only if the user asked for it; inside the factory, start a work order first"
 
-  local again="\"$GATE_SELF\" pr --root \"$root\" with the same --title and --body-file"
+  # gh would otherwise act on the repository GH_REPO names instead of the one at --root.
+  unset GH_REPO
+  [ ! -f "$body" ] || body="$(cd "$(dirname "$body")" && pwd -P)/$(basename "$body")"
+  local again="\"$GATE_SELF\" pr --root \"$root\"${title:+ --title $(shell_quote "$title")} --body-file $(shell_quote "${body:-<file>}")"
   require_publishable "$root" "$state_file" pr "$again"
   local head last_pushed
   head=$(git -C "$root" rev-parse HEAD)
@@ -816,8 +824,7 @@ cmd_pr() {
 
   local section missing=""
   [ -f "$body" ] || refuse "no body file at '$body' (the pull request body is read from a file)" \
-    "write the body to a file with ## Summary, ## Validation and ## Inspection, then run \"$GATE_SELF\" pr --root \"$root\" --title \"<title>\" --body-file \"<file>\""
-  body="$(cd "$(dirname "$body")" && pwd -P)/$(basename "$body")"
+    "write the body to a file with ## Summary, ## Validation and ## Inspection, then run $again"
   for section in Summary Validation Inspection; do
     grep -q "^## $section[[:space:]]*$" "$body" || missing="${missing:+$missing, }## $section"
   done
@@ -858,7 +865,7 @@ cmd_pr() {
     done_line="pr: updated PR $number ($url)."
   else
     [ -n "$title" ] || refuse "no title (this branch has no open pull request, so pr opens one)" \
-      "run \"$GATE_SELF\" pr --root \"$root\" --body-file \"$body\" again with --title \"<title>\""
+      "run $again --title '<title>'"
     local base stakes mode kind="PR"
     base=$(jq -r '.base' "$state_file")
     stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
