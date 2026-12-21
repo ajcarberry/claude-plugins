@@ -7,7 +7,7 @@ Box and label the validated, inspected commit onto the remote, watch CI, and han
 1. **Check mode & ownership:** Run `"<gate>" status --root "<repo>" --json`.
    - If `foreign_pr` is `true`, stop and ask before touching someone else's PR.
    - Check repository ownership (`gh repo view --json owner,isFork,parent`). If targeting a **third-party upstream repository** not owned by the authenticated user/org, confirm with the user before pushing or creating a PR.
-2. **Push (every push: initial, CI self-heal, feedback rework):** run `"<gate>" push --root "<repo>"`. It checks the stamp, mode, branch, review at `HEAD` and push budget, pushes, and counts the push. On a refusal, do what its `Next:` says.
+2. **Push (every push: initial, CI self-heal, feedback rework):** run `"<gate>" push --root "<repo>"`. It checks the stamp, mode, branch, review at `HEAD` and push budget, pushes, and counts the push. After a deliberate rebase, add `--force-with-lease`. On a refusal, do what its `Next:` says.
 3. **Mode A — No open PR yet (First Pack):**
    - Verify commits exist ahead of `<base>` (`git log <base>..HEAD --oneline`).
    - Push using Step 2.

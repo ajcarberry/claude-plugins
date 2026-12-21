@@ -672,6 +672,85 @@ out=$(push6); rc=$?
 check "version 1 order pushes without a recorded review" "0" "$rc"
 check "version 1 push reaches the remote" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
 
+# 20. push --force-with-lease: publishes a deliberate rebase, never over commits this branch has not had
+force6() { bash "$GATE" push --root "$REPO6" --force-with-lease 2>&1; }
+# Rewrites the order's commits on top of a new base commit, as a rebase onto a moved main does.
+rebase6() {
+  git -C "$REPO6" checkout -q main
+  echo "$1" > "$REPO6/base-$1.txt" && git -C "$REPO6" add "base-$1.txt" && git -C "$REPO6" commit -q -m "base $1"
+  git -C "$REPO6" checkout -q feat/push && git -C "$REPO6" rebase -q main 2>/dev/null
+}
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+rebase6 one
+stamp6; review6 clean
+
+# 20a. Without the flag a rebased branch still refuses, and the refusal names the flag
+before6=$(remote6)
+out=$(push6); rc=$?
+check "plain push after a rebase refuses" "1" "$rc"
+check_contains "diverged refusal names the flag" "Next: if you rebased feat/push on purpose, run \"$GATE\" push --root" "$out"
+check_contains "diverged refusal spells the flag" "push --root \"$(git -C "$REPO6" rev-parse --show-toplevel)\" --force-with-lease" "$out"
+check "plain push after a rebase leaves the remote alone" "$before6" "$(remote6)"
+check "plain push after a rebase is not counted" "0" "$(jq -r '.push_count' "$ST6")"
+
+# 20b. There is no bare force
+bash "$GATE" push --root "$REPO6" --force >/dev/null 2>&1
+check "push --force is not a flag" "2" "$?"
+check "push --force leaves the remote alone" "$before6" "$(remote6)"
+
+# 20c. With the flag the rebased branch is published, counted and recorded
+out=$(force6); rc=$?
+check "push --force-with-lease after a rebase exits 0" "0" "$rc"
+check "force push reaches the remote at HEAD" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
+check "force push is counted" "1" "$(jq -r '.push_count' "$ST6")"
+check "force push records last_pushed" "$(git -C "$REPO6" rev-parse HEAD)" "$(jq -r '.last_pushed' "$ST6")"
+
+# 20d. The flag skips none of the normal checks
+rebase6 two
+out=$(force6); rc=$?
+check "force push with a stale stamp refuses" "1" "$rc"
+check_contains "stale-stamp force refusal names the fix" "Next: run validation (procedures/08-validate.md)" "$out"
+check_contains "stale-stamp force refusal keeps the flag" "--force-with-lease" "$out"
+stamp6
+out=$(force6); rc=$?
+check "force push without a review at HEAD refuses" "1" "$rc"
+check_contains "unreviewed force refusal names the fix" "Next: run \"$GATE\" brief --root" "$out"
+review6 clean
+jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+out=$(force6); rc=$?
+check "force push at the budget refuses" "1" "$rc"
+check_contains "budget force refusal names the fix" "Next: stop and escalate to the user" "$out"
+jq '.push_count = 1' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+
+# 20e. A commit someone else pushed is never overwritten, whether or not it was fetched
+CLONE6="$T/push clone"
+git clone -q -b feat/push "$ORIGIN6" "$CLONE6"
+git -C "$CLONE6" config user.email "other@example.com"
+git -C "$CLONE6" config user.name "Other"
+echo "theirs" > "$CLONE6/theirs.txt" && git -C "$CLONE6" add theirs.txt && git -C "$CLONE6" commit -q -m "theirs"
+git -C "$CLONE6" push -q origin feat/push
+theirs6=$(remote6)
+out=$(force6); rc=$?
+check "force push over an unfetched commit refuses" "1" "$rc"
+check_contains "unfetched refusal names the fix" "Next: git fetch origin, then bring any commit on origin/feat/push that you do not have into feat/push" "$out"
+check "unfetched commit survives" "$theirs6" "$(remote6)"
+git -C "$REPO6" fetch -q origin
+out=$(force6); rc=$?
+check "force push over a fetched commit refuses" "1" "$rc"
+check "fetched commit survives" "$theirs6" "$(remote6)"
+check "refused force pushes are not counted" "1" "$(jq -r '.push_count' "$ST6")"
+
+# 20f. The base branch is never force-pushed
+git -C "$REPO6" checkout -q main
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+stamp6; review6 clean
+mainremote6=$(git -C "$ORIGIN6" rev-parse refs/heads/main)
+out=$(force6); rc=$?
+check "force push of the base branch refuses" "1" "$rc"
+check_contains "base-branch refusal names the fix" "Next: move the commits to a feature branch" "$out"
+check "base branch on the remote is unchanged" "$mainremote6" "$(git -C "$ORIGIN6" rev-parse refs/heads/main)"
+git -C "$REPO6" checkout -q feat/push
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]

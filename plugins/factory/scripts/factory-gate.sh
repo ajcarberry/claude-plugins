@@ -691,10 +691,11 @@ cmd_repin_inspect() {
 
 cmd_push() {
   require_jq
-  local root_arg="$PWD"
+  local root_arg="$PWD" force="false"
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
+      --force-with-lease) force="true"; shift ;;
       *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
   done
@@ -712,6 +713,8 @@ cmd_push() {
   max_pushes=$(jq -r '.max_pushes // 6' "$state_file")
   cur_branch=$(current_branch_of "$root")
   again="\"$GATE_SELF\" push --root \"$root\""
+  local force_again="$again --force-with-lease"
+  [ "$force" = "false" ] || again="$force_again"
 
   case "$mode" in
     local-only|plan-only)
@@ -748,7 +751,22 @@ cmd_push() {
   [ "$push_count" -lt "$max_pushes" ] || refuse "the push budget is used up ($push_count of $max_pushes pushes)" \
     "stop and escalate to the user (Andon Cord)"
 
-  if ! git -C "$root" push -u origin "$branch" >&2; then
+  if [ "$force" = "true" ]; then
+    if [ "$branch" = "$(jq -r '.base // ""' "$state_file")" ] || [ "$branch" = "$(default_branch_for "$root")" ]; then
+      refuse "--force-with-lease would rewrite $branch (it is the base branch, which others build on)" \
+        "move the commits to a feature branch and start a new work order for it"
+    fi
+    # The lease alone trusts the last fetch; --force-if-includes also requires that this
+    # branch once contained the remote tip, so a fetched but unmerged commit is safe too.
+    git -C "$root" push -u --force-with-lease --force-if-includes origin "$branch" >&2 || \
+      refuse "git push --force-with-lease failed (the push was not counted)" \
+        "git fetch origin, then bring any commit on origin/$branch that you do not have into $branch, or fix the other cause shown above, then run $again"
+  elif ! git -C "$root" push -u origin "$branch" >&2; then
+    if git -C "$root" rev-parse --verify -q "refs/remotes/origin/$branch" >/dev/null \
+      && ! git -C "$root" merge-base --is-ancestor "refs/remotes/origin/$branch" HEAD; then
+      refuse "git push failed and $branch no longer contains origin/$branch (the push was not counted)" \
+        "if you rebased $branch on purpose, run $force_again; otherwise bring the commits on origin/$branch into $branch, then run $again"
+    fi
     refuse "git push failed (the push was not counted)" "fix the cause shown above, then run $again"
   fi
   local head_now now tmp="$state_file.tmp.$$"
