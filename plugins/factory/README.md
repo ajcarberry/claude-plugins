@@ -42,4 +42,4 @@ Shared passive standards: `commit-conventions` and `writing-docs`.
 
 ## Running a Work Order from Another Agent
 
-On Claude Code and Codex, station skills never start on their own. To have a delegated agent run a work order, name the command in its prompt: `/factory:factory <task>` on Claude Code (top-level sessions only; Claude Code refuses these skills inside subagents), `$` + `factory` on Codex, `/factory <task>` on Antigravity. See the repository README for the subagent fallback.
+On Claude Code and Codex, station skills never start on their own. On Antigravity an unasked start is possible (tracked in issue #7). To have a delegated agent run a work order, name the command in its prompt: `/factory:factory <task>` on Claude Code (top-level sessions only; Claude Code refuses these skills inside subagents), `$` + `factory` on Codex, `/factory <task>` on Antigravity. See the repository README for the subagent fallback.
