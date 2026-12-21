@@ -17,7 +17,7 @@ Box and label the validated, inspected commit onto the remote, watch CI, and han
      - `## Summary` (2–5 bullets from blueprint/log)
      - `## Validation` (exact commands run + results)
      - `## Inspection` (reviewer provider provenance, blockers fixed, any dismissed blockers verbatim with rebuttal, carried `Nit:` items)
-   - Create PR via `gh pr create --title "<title>" --body-file .factory/pr-body.md --base <base>` (use `--draft` when `auto_ship_allowed` is `false`; ready PR when `auto_ship_allowed` is `true`).
+   - Create PR via `gh pr create --title "<title>" --body-file .factory/pr-body.md --base <base>` (use `--draft` when `auto_ship_allowed` is `false`, which is always the case in `no-auto-ship` mode; ready PR when `auto_ship_allowed` is `true`).
 4. **CI Watch & Bounded Self-Heal (<=2 cycles):**
    - Wait briefly for checks to register, then inspect `gh pr checks`. Treat empty check rollups on repos with configured workflows as `pending`/`unknown`, never green.
    - On CI failure: read `gh run view --log-failed`, trace root cause (`references/root-cause.md`), increment `ci_cycles` (`"<gate>" advance --root "<repo>" --bump ci_cycles`), fix, commit, **re-run `procedures/08-validate.md` and `procedures/09-inspect.md`**, and push using Step 2. Escalate before weakening tests or modifying CI workflow files (unless verified by an independent reviewer), or if 2 CI cycles fail.

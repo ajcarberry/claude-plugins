@@ -44,5 +44,5 @@ Resolve the plugin gate script path once relative to this loaded `SKILL.md` (`<p
    - `inspect` → [09-inspect.md](../../procedures/09-inspect.md)
    - `pack` → [10-pack.md](../../procedures/10-pack.md)
    - `ship` → [11-ship.md](../../procedures/11-ship.md)
-4. After finishing a step, run `"<gate>" next --root "<repo>"`. If `next_step` is `done`, stop and report; otherwise advance via `"<gate>" advance --root "<repo>" --step <next_step>` and continue.
-5. **Andon Cord (stop and surface to the user only when):** genuine product/business ambiguity has no codebase answer, a persisted circuit breaker trips (3 strikes / 2 rework or CI cycles / push budget), a third-party upstream fork requires publication consent, or merging `stakes: high`.
+4. After finishing a step, run `"<gate>" next --root "<repo>"`. If `next_step` is `done`, run `"<gate>" advance --root "<repo>" --step done`, then stop and report; otherwise advance via `"<gate>" advance --root "<repo>" --step <next_step>` and continue.
+5. **Andon Cord (stop and surface to the user only when):** genuine product/business ambiguity has no codebase answer, a persisted circuit breaker trips (3 strikes / a 3rd rework or CI cycle would be needed / push budget), a third-party upstream fork requires publication consent, or merging `stakes: high`.

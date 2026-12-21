@@ -235,6 +235,7 @@ cmd_init() {
       updated_at: $now
     }' > "$tmp"
   mv "$tmp" "$state_file"
+  touch "$root/.factory/log.md"
   cat "$state_file"
 }
 
@@ -340,7 +341,8 @@ cmd_next() {
       next_step: $nxt,
       tier: .tier,
       stakes: .stakes,
-      budgets_ok: (.review_cycles < .max_review_cycles and .ci_cycles < .max_ci_cycles and .push_count < .max_pushes),
+      # Budgets count cycles/pushes already used; trip only once one beyond the budget was needed.
+      budgets_ok: (.review_cycles <= .max_review_cycles and .ci_cycles <= .max_ci_cycles and .push_count <= .max_pushes),
       review_cycles: .review_cycles,
       ci_cycles: .ci_cycles,
       push_count: .push_count
@@ -376,12 +378,13 @@ cmd_status() {
     pr_json=$(cd "$root" && gh pr view --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable 2>/dev/null || echo "null")
   fi
 
-  local state_json='null' stakes="standard" auto_ship_allowed="false"
+  local state_json='null' stakes="standard" mode="full" auto_ship_allowed="false"
   if [ -f "$state_file" ]; then
     state_json=$(cat "$state_file")
     stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
+    mode=$(jq -r '.mode // "full"' "$state_file")
   fi
-  if can_auto_ship "$stakes" "$cfg"; then auto_ship_allowed="true"; fi
+  if [ "$mode" != "no-auto-ship" ] && can_auto_ship "$stakes" "$cfg"; then auto_ship_allowed="true"; fi
 
   jq -n \
     --arg root "$root" \
@@ -440,6 +443,7 @@ cmd_stamp_begin() {
   ensure_exclude "$root"
   mkdir -p "$root/.factory"
   printf '%s %s %s %s\n' "$tree" "$head" "$branch" "$(iso_now)" > "$root/.factory/validation-pending"
+  echo "stamp-begin: snapshot taken for tree $tree on $branch."
 }
 
 cmd_stamp_fail() {
@@ -490,6 +494,7 @@ cmd_stamp_clean() {
   printf 'clean %s %s %s %s\n' "$cur_tree" "$cur_head" "$cur_branch" "$(iso_now)" > "$tmp"
   mv "$tmp" "$stamp"
   rm -f "$pending"
+  echo "stamp-clean: clean stamp written for tree $cur_tree on $cur_branch."
 }
 
 cmd_record_review() {
@@ -519,6 +524,7 @@ cmd_record_review() {
     '.reviews += [{target:$target,provider:$provider,verdict:$verdict,blockers:$blockers,head:$head,tree:$tree,at:$now}] | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
+  echo "record-review: recorded $verdict $target review ($blockers blockers) from $provider."
 }
 
 cmd_repin_inspect() {
