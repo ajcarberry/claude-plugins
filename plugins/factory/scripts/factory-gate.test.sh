@@ -9,6 +9,8 @@ GATE="$HERE/factory-gate.sh"
 CLAUDE_HOOK="$HERE/claude-hook.sh"
 CODEX_HOOK="$HERE/codex-hook.sh"
 AGY_HOOK="$HERE/agy-hook.sh"
+# Set in a dispatched worker's shell, these would silence the SessionStart tests.
+unset FACTORY_SUPPRESS_SESSION_START ORCA_DISPATCH_ID ORCA_TASK_ID ORCA_WORKER_ID ORCA_AGENT_WORKER
 
 T=$(mktemp -d)
 trap 'rm -rf "$T"' EXIT
@@ -367,6 +369,12 @@ agy_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hookEventName:"SessionStar
 check "AGY SessionStart suppressed for real Orca preamble" "{}" "$agy_real_worker"
 claude_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hook_event_name:"SessionStart",prompt:"Your task ID is task_abc. FACTORY_SUPPRESS_SESSION_START: 1"}' | bash "$CLAUDE_HOOK")
 check "Claude SessionStart suppressed for real Orca preamble" "" "$claude_real_worker"
+# A prompt larger than a pipe holds, with the preamble at its start: about 100 KB, under Linux's limit for one argument
+long_prompt() { jq -n --arg cwd "$REPO3" --arg first "$1" '($first + "\n" + ("one more line of a long task text\n" * 3000)) as $p | {cwd:$cwd,hook_event_name:"SessionStart",hookEventName:"SessionStart",prompt:$p,lastUserInput:$p}'; }
+check "Claude SessionStart suppressed for a long worker prompt" "" "$(long_prompt "Your task ID is task_abc." | bash "$CLAUDE_HOOK")"
+check "Codex SessionStart suppressed for a long worker prompt" "" "$(long_prompt "Your task ID is task_abc." | bash "$CODEX_HOOK")"
+check "AGY SessionStart suppressed for a long worker prompt" "{}" "$(long_prompt "Your task ID is task_abc." | bash "$AGY_HOOK")"
+check_contains "a long prompt without a preamble still shows the order" "Work Order" "$(long_prompt "Please continue." | bash "$CLAUDE_HOOK")"
 
 # 14i. repin-inspect rewrites only the Pinned HEAD line to the current HEAD
 OLD_SHA=$(git -C "$REPO3" rev-parse HEAD)
@@ -957,6 +965,10 @@ open_pr7 7 OPEN me; : > "$GH7/user"
 refuses7 "unknown gh user" "Next: run gh auth status" --title "T" --body-file "$BODY7"
 gh7_reset; echo "error connecting to api.github.com" > "$GH7/view_error"
 refuses7 "PR lookup failed" "Next: fix the cause shown above" --title "T" --body-file "$BODY7"
+gh7_reset; echo '{"number":"7abc","state":"OPEN","author":{"login":"me"}}' > "$GH7/pr"
+refuses7 "a PR number that is not a number" "Next: fix the cause shown above, then run \"$GATE\" pr --root" --title "T" --body-file "$BODY7"
+echo '{"number":7,"state":"OPEN","author":"me"}' > "$GH7/pr"
+refuses7 "a PR author that is not an object" "Next: fix the cause shown above, then run \"$GATE\" pr --root" --title "T" --body-file "$BODY7"
 gh7_reset
 
 # 21f. no-auto-ship opens a draft against the order's base and records the number
@@ -1009,6 +1021,14 @@ mkdir -p "$GH7/home/.agents" && echo '{"auto_ship":false}' > "$GH7/home/.agents/
 init7 --stakes standard; ready7
 pr7 --title "T" --body-file "$BODY7" >/dev/null
 check_contains "auto_ship false in config opens a draft" "[--draft]" "$(gh7_log)"
+# An unreadable config could hold auto_ship false, so pr does not guess between a draft and a ready PR
+rm -f "$GH7/log"; echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
+refuses7 "an unreadable config" "Next: ask the user to repair or remove $GH7/home/.agents/factory.json, then run \"$GATE\" pr --root" --title "T" --body-file "$BODY7"
+echo '[]' > "$GH7/home/.agents/factory.json"
+refuses7 "a config that is not an object" "Next: ask the user to repair or remove $GH7/home/.agents/factory.json" --title "T" --body-file "$BODY7"
+open_pr7 7 OPEN me
+pr7 --body-file "$BODY7" >/dev/null
+check "updating an open PR needs no config" "[pr][edit][7][--body-file][$BODY7]" "$(gh7_log)"
 rm -f "$GH7/home/.agents/factory.json"
 
 # 21k. The command a refusal prints runs as printed, whatever the title holds
@@ -1085,6 +1105,15 @@ check "a failed PR lookup shows gh's message" '"error connecting to api.github.c
 check "a failed PR lookup still prints the rest of status" '"feat/pr"' "$(field7 branch)"
 gh7_reset
 check "a skipped lookup is unknown" '"unknown"' "$(FACTORY_TEST_OFFLINE=1 status7 | jq -c .foreign_pr)"
+open_pr7 '"7abc"' OPEN me
+check "a malformed PR reply is unknown" '"unknown"' "$(field7 foreign_pr)"
+gh7_reset
+init7 --stakes standard
+check "status allows auto-ship by default" "[true,null]" "$(status7 | jq -c '[.auto_ship_allowed,.config_error]')"
+mkdir -p "$REPO7/.agents" && echo '{"auto_ship":false' > "$REPO7/.agents/factory.json"
+check "status does not allow auto-ship on an unreadable config" "false" "$(field7 auto_ship_allowed)"
+check_contains "status names the unreadable config" "/pr repo/.agents/factory.json is unreadable" "$(field7 config_error)"
+rm -r "$REPO7/.agents"
 GH_REPO=other/repo status7 >/dev/null
 check "status ignores GH_REPO" "unset" "$(cat "$GH7/repo_env")"
 git -C "$REPO7" remote rename origin gone7 && git -C "$REPO7" remote remove gone7
@@ -1172,6 +1201,10 @@ order9; pr9 '.mergeable=null'
 refuses9 "no mergeable state" "Next: check PR 5 on GitHub"
 order9; pr9 '.isDraft=null'
 refuses9 "no draft state" "Next: check PR 5 on GitHub"
+order9; pr9 '.number="5abc"'
+refuses9 "a PR number that is not a number" "Next: fix the cause shown above, then run \"$GATE\" merge --root"
+order9; pr9 '.author="me"'
+refuses9 "a PR author that is not an object" "Next: fix the cause shown above, then run \"$GATE\" merge --root"
 order9; echo '{broken' > "$ST9"
 refuses9 "an unreadable order" "Next: ask the user to repair or remove"
 order9; jq 'del(.base)' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
@@ -1204,10 +1237,16 @@ order9; echo '[{"name":"lint","bucket":"pass"},{"name":null,"bucket":"pending"}]
 refuses9 "a pending check without a name" "Next: wait for (unnamed) to finish"
 order9; echo '[{"name":"lint","bucket":"pass"},{"name":"odd"}]' > "$GH7/checks"
 refuses9 "a check without a result" "Next: wait for odd to finish"
+order9; echo '[{"name":"lint","bucket":"pass"},{"name":{"a":1},"bucket":"fail"}]' > "$GH7/checks"
+refuses9 "a failed check whose name is not text" 'Next: fix {"a":1}'
 order9; rm "$GH7/checks"; repo9 '.owner.login="some-org"'
 refuses9 "no checks on a repository that is not yours" "Next: wait for the checks to start"
 order9; repo9 '.squashMergeAllowed=false | .mergeCommitAllowed=false | .rebaseMergeAllowed=false'
 refuses9 "no merge method" "Next: ask the user to allow a merge method"
+for r in '{broken' '[]' '{"owner":"me","squashMergeAllowed":true}' ''; do
+  order9; printf '%s' "$r" > "$GH7/repo"
+  refuses9 "malformed repository settings '$r'" "Next: run gh repo view --json owner,squashMergeAllowed"
+done
 
 order9; echo "HTTP 403" > "$GH7/ready_error"
 refuses9 "gh pr ready failed" "Next: fix the cause shown above"
@@ -1309,6 +1348,9 @@ check "merge after the queue finished closes the order" "0 no none" \
 order9; pr9 '.state="MERGED" | .headRefOid="0123456789abcdef0123456789abcdef01234567"'
 refuses9 "later commits than the merged PR" "Next: run \"$GATE\" pr --root"
 check "later commits keep the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
+order9; pr9 '.state="MERGED" | .baseRefName="release"'
+refuses9 "a PR merged into another base" "Next: ask the user whether PR 5 at $head9 belongs in release"
+check "a merge into another base keeps the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
 
 # 24h2. Only the order's own merged PR closes it
 keeps9() { check "the order survives: $1" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"; }
@@ -1327,6 +1369,8 @@ keeps9 "a merged PR without a commit"
 pr9 '.state="MERGED"'
 refuses9 "a merged PR that nothing local can confirm" "Next: ask the user to confirm that PR 5 at $head9 holds all the work"
 keeps9 "a merged PR that nothing local can confirm"
+pr9 '.state="MERGED" | .baseRefName="release"'
+refuses9 "a PR merged into another base, its branch gone" "Next: ask the user whether PR 5 at $head9 belongs in release"
 git -C "$REPO9" checkout -q -b feat/merge && git -C "$REPO9" branch -q -D feat/other9
 
 # 24i. The hook asks before the gate's own merge when a person has to approve it
@@ -1387,6 +1431,8 @@ echo '{"auto_ship_max_stakes":"low"}' > "$GH7/home/.agents/factory.json"
 asks9 "stakes above the auto_ship cap" "\"$GATE\" merge --root \"$AUTO9\""
 echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
 asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
+bash "$GATE" stamp-begin --root "$AUTO9" >/dev/null && bash "$GATE" stamp-clean --root "$AUTO9" >/dev/null
+asks9 "a raw gh pr merge under an unreadable config" "cd \"$AUTO9\" && gh pr merge 5"
 rm "$GH7/home/.agents/factory.json"
 jq '.mode = "no-auto-ship"' "$AUTO9/.factory/state.json" > "$T/auto.json" && mv "$T/auto.json" "$AUTO9/.factory/state.json"
 asks9 "no-auto-ship mode" "\"$GATE\" merge --root \"$AUTO9\""

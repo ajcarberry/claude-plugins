@@ -95,6 +95,18 @@ load_config_json() {
   printf '%s' "$merged"
 }
 
+# Prints the first config file that exists but holds no JSON object, or nothing. load_config_json skips
+# such a file, so whoever decides by auto_ship must ask here first: it may have said false.
+unreadable_config() {
+  local f
+  for f in "$HOME/.agents/factory.json" "$1/.agents/factory.json"; do
+    if [ -e "$f" ] && [ "$(jq -r 'type' "$f" 2>/dev/null)" != "object" ]; then
+      printf '%s' "$f"
+      return 0
+    fi
+  done
+}
+
 route_for_tier_and_mode() {
   local tier="$1" mode="${2:-full}"
   local base_route
@@ -392,7 +404,8 @@ lookup_branch_pr() {
   local root="$1" out
   if [ -z "$(git -C "$root" remote 2>/dev/null)" ]; then echo null; return 0; fi
   if out=$(gh_read "$root" pr view ${2:+"$2"} --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable); then
-    [ "$(printf '%s' "$out" | jq -r 'type' 2>/dev/null)" = "object" ] || { echo "gh pr view printed no pull request"; return 1; }
+    [ "$(printf '%s' "$out" | jq -r 'type == "object" and (.number | type == "number" and . > 0 and floor == .) and (.author | type) == "object"' 2>/dev/null)" = "true" ] || \
+      { echo "gh pr view printed no pull request with a number and an author"; return 1; }
     printf '%s\n' "$out"
     return 0
   fi
@@ -424,8 +437,9 @@ cmd_status() {
   if check_stamp_fresh "$root"; then stamp_fresh="true"; fi
 
   # pr_error set means the lookup failed, so whose pull request this is stays unknown.
-  local cfg pr_json='null' gh_user="" pr_error=""
+  local cfg bad_config pr_json='null' gh_user="" pr_error=""
   cfg=$(load_config_json "$root")
+  bad_config=$(unreadable_config "$root")
   if [ "${FACTORY_TEST_OFFLINE:-0}" = "1" ]; then
     pr_error="lookup skipped (FACTORY_TEST_OFFLINE)"
   else
@@ -444,7 +458,7 @@ cmd_status() {
     stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
     mode=$(jq -r '.mode // "full"' "$state_file")
   fi
-  if [ "$mode" != "no-auto-ship" ] && can_auto_ship "$stakes" "$cfg"; then auto_ship_allowed="true"; fi
+  if [ "$mode" != "no-auto-ship" ] && [ -z "$bad_config" ] && can_auto_ship "$stakes" "$cfg"; then auto_ship_allowed="true"; fi
 
   jq -n \
     --arg root "$root" \
@@ -461,6 +475,7 @@ cmd_status() {
     --arg pr_error "$pr_error" \
     --argjson state "$state_json" \
     --argjson config "$cfg" \
+    --arg bad_config "$bad_config" \
     '{
       root: $root,
       branch: $branch,
@@ -478,7 +493,8 @@ cmd_status() {
       pr_lookup_error: (if $pr_error != "" then $pr_error else null end),
       pr_closed_or_merged: (if $pr != null then ($pr.state == "MERGED" or $pr.state == "CLOSED") else false end),
       state: $state,
-      config: $config
+      config: $config,
+      config_error: (if $bad_config != "" then "\($bad_config) is unreadable; ask the user to repair or remove it" else null end)
     }'
 }
 
@@ -941,7 +957,10 @@ cmd_pr() {
   else
     [ -n "$title" ] || refuse "no title (this branch has no open pull request, so pr opens one)" \
       "run $again --title '<title>'"
-    local base stakes mode kind="PR"
+    local base stakes mode bad_config kind="PR"
+    bad_config=$(unreadable_config "$root")
+    [ -z "$bad_config" ] || refuse "$bad_config is unreadable (it decides whether the pull request opens as a draft)" \
+      "ask the user to repair or remove $bad_config, then run $again"
     base=$(jq -r '.base' "$state_file")
     stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
     mode=$(jq -r '.mode // "full"' "$state_file")
@@ -995,14 +1014,18 @@ require_order_pr() {
 
 # Archives and removes the order once GitHub reports its pull request $3 merged at commit $5.
 close_merged_order() {
-  local root="$1" state_file="$2" pr_json="$3" method="$4" expected="$5" again="$6" number merged_head dest
+  local root="$1" state_file="$2" pr_json="$3" method="$4" expected="$5" again="$6" number merged_head base pr_base dest
   require_order_pr "$pr_json" "$(jq -r '.branch' "$state_file")" "$root" "$again"
   number=$(printf '%s' "$pr_json" | jq -r '.number')
   merged_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid')
+  [ -z "$expected" ] || [ "$merged_head" = "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the order is at ${expected:0:12} (closing it would drop the difference)" \
+    "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>' to open a pull request for the later commits"
+  base=$(jq -r '.base' "$state_file")
+  pr_base=$(printf '%s' "$pr_json" | jq -r '.baseRefName // ""')
+  [ "$pr_base" = "$base" ] || refuse "PR $number merged into '$pr_base', but the work order is for $base (the work may be missing from $base)" \
+    "ask the user whether PR $number at $merged_head belongs in $pr_base and holds all the work; if so, run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
   [ -n "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the local branch $(jq -r '.branch' "$state_file") is gone (it may have held later commits)" \
     "ask the user to confirm that PR $number at $merged_head holds all the work, then run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
-  [ "$merged_head" = "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the order is at ${expected:0:12} (closing it would drop the difference)" \
-    "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>' to open a pull request for the later commits"
   record_merge "$state_file" merged "$number" "$method" "$merged_head"
   dest=$(cmd_archive --root "$root")
   [ -s "$dest" ] || refuse "the archive of the work order was not written (.factory/ was kept)" "fix the cause shown above, then run $again"
@@ -1087,6 +1110,9 @@ cmd_merge() {
     echo "$repo" >&2
     refuse "could not read the repository's merge settings (merge picks an allowed method)" "fix the cause shown above, then run $again"
   }
+  [ "$(printf '%s' "$repo" | jq -r 'type == "object" and (.owner | type) == "object"' 2>/dev/null)" = "true" ] || \
+    refuse "gh repo view printed no settings for the repository (merge picks an allowed method)" \
+      "run gh repo view --json owner,squashMergeAllowed to see what is wrong, then run $again"
   checks=$(gh_read "$root" pr checks "$number" --json name,bucket) || {
     case "$checks" in
       *"no checks reported"*) checks='[]' ;;
@@ -1098,7 +1124,7 @@ cmd_merge() {
     refuse "gh pr checks printed no list of checks for PR $number (that is not a green result)" \
       "run gh pr checks $number to see what is wrong, then run $again"
   # "<how many>:<their names>", so a check without a name still counts.
-  local summary='"\(length):\(map(.name // "" | if . == "" then "(unnamed)" else . end) | join(", "))"'
+  local summary='"\(length):\(map(.name // "" | tostring | if . == "" then "(unnamed)" else . end) | join(", "))"'
   failing=$(printf '%s' "$checks" | jq -r "map(select(.bucket == \"fail\" or .bucket == \"cancel\")) | $summary")
   running=$(printf '%s' "$checks" | jq -r "map(select(.bucket | IN(\"pass\", \"skipping\", \"fail\", \"cancel\") | not)) | $summary")
   passed=$(printf '%s' "$checks" | jq -r "map(select(.bucket == \"pass\")) | $summary")
@@ -1163,7 +1189,7 @@ cmd_merge() {
 # A guard rail for ordinary invocations, not a security boundary: it matches loosely and asks
 # whenever it cannot tell. It does not chase commands built to get past it.
 merge_approval_reason() {
-  local cmd="$1" flat rest root="" state_file mode stakes f
+  local cmd="$1" flat rest root="" state_file mode stakes bad_config
   local word='(^|[^A-Za-z0-9_./-])merge([^A-Za-z0-9_./-]|$)'
   local redir='([[:space:]]*[0-9&]*[<>]+&?[[:space:]]*[^[:space:]<>]+)*'
   local script='(factory-gate\.sh|[$][^[:space:]]*|[$][(][^)]*[)][^[:space:]]*|`[^`]*`[^[:space:]]*)'
@@ -1200,12 +1226,11 @@ merge_approval_reason() {
     approval_line "no readable work order at $root"
     return 0
   fi
-  for f in "$HOME/.agents/factory.json" "$root/.agents/factory.json"; do
-    if [ -e "$f" ] && [ "$(jq -r 'type' "$f" 2>/dev/null)" != "object" ]; then
-      approval_line "$f is unreadable"
-      return 0
-    fi
-  done
+  bad_config=$(unreadable_config "$root")
+  if [ -n "$bad_config" ]; then
+    approval_line "$bad_config is unreadable"
+    return 0
+  fi
   if [ "$mode" != "full" ] || ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
     approval_line "stakes $stakes, mode $mode, or auto_ship is off"
   fi
@@ -1365,7 +1390,13 @@ cmd_check_cmd() {
             '{decision:"deny",reason:$r}'
           exit 0
         fi
-        local stakes cfg
+        local stakes cfg bad_config
+        bad_config=$(unreadable_config "$root")
+        if [ -n "$bad_config" ]; then
+          jq -n --arg r "Factory gate: merge requires explicit human confirmation ($bad_config is unreadable)." \
+            '{decision:"ask",reason:$r}'
+          exit 0
+        fi
         stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
         cfg=$(load_config_json "$root")
         if ! can_auto_ship "$stakes" "$cfg"; then
@@ -1403,7 +1434,8 @@ cmd_session_start() {
      || [ -n "${ORCA_AGENT_WORKER:-}" ] || [ "${FACTORY_SUPPRESS_SESSION_START:-}" = "1" ]; then
     exit 0
   fi
-  if printf '%s' "$user_input" | grep -qiE '(Task ID:|Dispatch ID:|Your task ID is|Your dispatch ID is|FACTORY_SUPPRESS_SESSION_START)'; then
+  # Not a pipe: grep -q stops at the match, and under pipefail the cut-off writer would read as "no match".
+  if grep -qiE '(Task ID:|Dispatch ID:|Your task ID is|Your dispatch ID is|FACTORY_SUPPRESS_SESSION_START)' <<< "$user_input"; then
     exit 0
   fi
 
