@@ -767,8 +767,13 @@ cmd_push() {
     "stop and escalate to the user (Andon Cord)"
 
   if [ "$force" = "true" ]; then
-    if [ "$branch" = "$(jq -r '.base // ""' "$state_file")" ] || [ "$branch" = "$(default_branch_for "$root")" ]; then
-      refuse "--force-with-lease would rewrite $branch (it is the base branch, which others build on)" \
+    # Ask the remote: a clone without origin/HEAD can only guess its default branch.
+    local remote_default
+    remote_default=$(git -C "$root" ls-remote --symref origin HEAD) || \
+      refuse "could not ask origin for its default branch (which is never force-pushed)" "fix the cause shown above, then run $again"
+    remote_default=$(printf '%s\n' "$remote_default" | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+    if [ "$branch" = "$(jq -r '.base // ""' "$state_file")" ] || [ "$branch" = "$remote_default" ]; then
+      refuse "--force-with-lease would rewrite $branch (it is the base or default branch, which others build on)" \
         "move the commits to a feature branch and start a new work order for it"
     fi
     # The lease alone trusts the last fetch; --force-if-includes also requires that this

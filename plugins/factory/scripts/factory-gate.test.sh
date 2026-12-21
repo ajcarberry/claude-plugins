@@ -751,6 +751,27 @@ check_contains "base-branch refusal names the fix" "Next: move the commits to a 
 check "base branch on the remote is unchanged" "$mainremote6" "$(git -C "$ORIGIN6" rev-parse refs/heads/main)"
 git -C "$REPO6" checkout -q feat/push
 
+# 20g. Nor is the remote's default branch, even when nothing local says which one that is
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+git -C "$REPO6" reset -q --hard origin/feat/push
+rebase6 three
+stamp6; review6 clean
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/feat/push
+before6=$(remote6)
+out=$(force6); rc=$?
+check "force push of the remote's default branch refuses" "1" "$rc"
+check_contains "default-branch refusal names the fix" "Next: move the commits to a feature branch" "$out"
+check "remote's default branch is unchanged" "$before6" "$(remote6)"
+git -C "$REPO6" remote set-url origin "$T/no such origin.git"
+out=$(force6); rc=$?
+check "force push refuses when the default branch is unknown" "1" "$rc"
+check_contains "unknown-default refusal says so" "could not ask origin for its default branch" "$out"
+check_contains "unknown-default refusal names the fix" "Next: fix the cause shown above, then run \"$GATE\" push" "$out"
+git -C "$REPO6" remote set-url origin "$ORIGIN6"
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
+out=$(force6); rc=$?
+check "the same force push succeeds on a branch that is not the default" "0" "$rc"
+
 # 21. pr: opens or updates the pull request after its checks pass (gh is faked; git and the remote are real)
 REPO7="$T/pr repo"
 ORIGIN7="$T/pr origin.git"
