@@ -399,10 +399,10 @@ check "init creates empty log.md (#19)" "yes" "$([ -f "$REPO4/.factory/log.md" ]
 echo "kept" > "$REPO4/.factory/log.md"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 check "re-init keeps existing log.md" "kept" "$(cat "$REPO4/.factory/log.md")"
-bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
-bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null; done
+bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0 >/dev/null
 check "second cycle ended clean keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
-bash "$GATE" advance --root "$REPO4" --step build --bump review_cycles >/dev/null
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null; done
 check "a third review cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
@@ -425,7 +425,7 @@ check "full mode status reports auto_ship_allowed true" "true" \
 check_contains "stamp-begin prints confirmation" "stamp-begin:" "$(bash "$GATE" stamp-begin --root "$REPO4" 2>/dev/null)"
 check_contains "stamp-clean prints confirmation" "stamp-clean:" "$(bash "$GATE" stamp-clean --root "$REPO4" 2>/dev/null)"
 check_contains "record-review prints confirmation" "record-review:" \
-  "$(bash "$GATE" record-review --root "$REPO4" --target impl --provider codex --verdict clean --blockers 0)"
+  "$(bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0)"
 bash "$GATE" advance --root "$REPO4" --step pack >/dev/null
 bash "$GATE" advance --root "$REPO4" --step done >/dev/null
 check "advance --step done completes the last step" "yes" \
@@ -433,6 +433,128 @@ check "advance --step done completes the last step" "yes" \
 check "finished work order shows current_step done in status" "done" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.state.current_step')"
 check "finished work order next_step is done" "done" "$(bash "$GATE" next --root "$REPO4" | jq -r '.next_step')"
+
+# 18. brief writes the pinned review brief; record-review ties a review to the pinned commit
+REPO5="$T/brief repo"
+git init -q -b main "$REPO5"
+git -C "$REPO5" config user.email "test@example.com"
+git -C "$REPO5" config user.name "Test"
+echo "1" > "$REPO5/x.txt"
+git -C "$REPO5" add x.txt && git -C "$REPO5" commit -q -m "init"
+git -C "$REPO5" checkout -q -b feat/brief
+echo "2" >> "$REPO5/x.txt" && git -C "$REPO5" commit -qam "change"
+SCRATCH="$T/scratch"
+mkdir -p "$SCRATCH"
+
+# 18a. Outside a work order, brief needs --out, and --out must be outside the repository
+out=$(bash "$GATE" brief --root "$REPO5" --target impl 2>&1); rc=$?
+check "brief without work order or --out refuses" "1" "$rc"
+check_contains "brief without --out names the fix" "Next: re-run with --out" "$out"
+out=$(bash "$GATE" brief --root "$REPO5" --target impl --out "$REPO5/brief.md" 2>&1); rc=$?
+check "brief --out inside the repository refuses" "1" "$rc"
+check_contains "brief --out inside repo names the fix" "Next: pass an --out path outside" "$out"
+check "refused --out leaves the tree clean" "" "$(git -C "$REPO5" status --porcelain)"
+out=$(bash "$GATE" brief --root "$REPO5" --target impl --out "$SCRATCH/missing/impl.md" 2>&1); rc=$?
+check "brief --out into a missing directory refuses" "1" "$rc"
+check_contains "missing --out directory names the fix" "Next: create that directory" "$out"
+bash "$GATE" brief --root "$REPO5" --target impl --out "$SCRATCH/impl.md" >/dev/null
+check "standalone brief --out exits 0" "0" "$?"
+check "standalone brief pins HEAD" "yes" \
+  "$(grep -qx "Pinned HEAD: $(git -C "$REPO5" rev-parse HEAD)" "$SCRATCH/impl.md" && echo yes || echo no)"
+
+# 18b. Bad target and dirty tree refuse with a Next: line
+bash "$GATE" init --root "$REPO5" --task "Brief" --stakes standard --tier 2 >/dev/null
+out=$(bash "$GATE" brief --root "$REPO5" --target code 2>&1); rc=$?
+check "brief with an unknown target refuses" "1" "$rc"
+check_contains "unknown target names the fix" "Next: re-run with --target impl or --target blueprint" "$out"
+echo "wip" >> "$REPO5/x.txt"
+out=$(bash "$GATE" brief --root "$REPO5" --target impl 2>&1); rc=$?
+check "brief on a dirty tree refuses" "1" "$rc"
+check_contains "dirty-tree brief names the fix" "Next: commit or discard the changes, then run" "$out"
+git -C "$REPO5" checkout -q -- x.txt
+
+# 18c. brief --target impl writes .factory/inspect-prompt.md with pin, base, rules and suppression
+PIN1=$(git -C "$REPO5" rev-parse HEAD)
+bash "$GATE" brief --root "$REPO5" --target impl >/dev/null
+check "brief --target impl exits 0" "0" "$?"
+BRIEF="$REPO5/.factory/inspect-prompt.md"
+check "brief pins HEAD" "Pinned HEAD: $PIN1" "$(grep '^Pinned HEAD: ' "$BRIEF")"
+check "brief writes the base line" "Base: main" "$(grep '^Base: ' "$BRIEF")"
+check_contains "brief writes the merge base" "Merge base: $(git -C "$REPO5" merge-base main HEAD)" "$(cat "$BRIEF")"
+check_contains "brief writes the suppression line" "FACTORY_SUPPRESS_SESSION_START: 1" "$(cat "$BRIEF")"
+check_contains "brief forbids edits" "Do not edit files" "$(cat "$BRIEF")"
+check_contains "impl brief allows read-only validation" "read-only validation" "$(cat "$BRIEF")"
+check_contains "brief writes the context marker" "## Task context" "$(cat "$BRIEF")"
+check "brief leaves the tree clean" "" "$(git -C "$REPO5" status --porcelain)"
+
+# 18d. Re-running brief re-pins and keeps the appended context exactly once
+printf 'Check the retry loop first.\n' >> "$BRIEF"
+echo "3" >> "$REPO5/x.txt" && git -C "$REPO5" commit -qam "fix"
+PIN2=$(git -C "$REPO5" rev-parse HEAD)
+bash "$GATE" brief --root "$REPO5" --target impl >/dev/null
+check "re-run brief pins the new HEAD" "Pinned HEAD: $PIN2" "$(grep '^Pinned HEAD: ' "$BRIEF")"
+check "re-run brief keeps the context once" "1" "$(grep -c 'Check the retry loop first.' "$BRIEF")"
+check "re-run brief keeps one marker" "1" "$(grep -c '^## Task context' "$BRIEF")"
+
+# 18e. repin-inspect on a gate-written brief behaves like brief --target impl
+printf 'Context line two.\n' >> "$BRIEF"
+echo "4" >> "$REPO5/x.txt" && git -C "$REPO5" commit -qam "fix two"
+PIN3=$(git -C "$REPO5" rev-parse HEAD)
+bash "$GATE" repin-inspect --root "$REPO5" >/dev/null
+check "repin-inspect alias re-pins a gate brief" "Pinned HEAD: $PIN3" "$(grep '^Pinned HEAD: ' "$BRIEF")"
+check "repin-inspect alias keeps context" "1" "$(grep -c 'Context line two.' "$BRIEF")"
+
+# 18f. brief --target blueprint writes .factory/redline-prompt.md and names the spec
+echo "# Spec" > "$REPO5/.factory/spec.md"
+bash "$GATE" brief --root "$REPO5" --target blueprint >/dev/null
+check "brief --target blueprint exits 0" "0" "$?"
+check_contains "blueprint brief names the spec" "Blueprint: .factory/spec.md" "$(cat "$REPO5/.factory/redline-prompt.md")"
+
+# 18g. record-review records the pinned commit, not the current HEAD
+echo "5" >> "$REPO5/x.txt" && git -C "$REPO5" commit -qam "after review"
+bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 >/dev/null
+check "record-review records the pinned HEAD" "$PIN3" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
+check "pinned review is not inline" "false" "$(jq -r '.reviews[-1].inline' "$REPO5/.factory/state.json")"
+bash "$GATE" record-review --root "$REPO5" --target impl --inline --provider claude --verdict clean --blockers 0 >/dev/null
+check "--inline records the current HEAD" "$(git -C "$REPO5" rev-parse HEAD)" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
+check "--inline is recorded" "true" "$(jq -r '.reviews[-1].inline' "$REPO5/.factory/state.json")"
+
+# 18h. record-review without a brief refuses and names both fixes
+rm -f "$REPO5/.factory/inspect-prompt.md"
+out=$(bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 2>&1); rc=$?
+check "record-review without a brief refuses" "1" "$rc"
+check_contains "no-brief refusal names brief" "Next: run" "$out"
+check_contains "no-brief refusal names brief command" "brief --root" "$out"
+check_contains "no-brief refusal names --inline" "--inline" "$out"
+
+# 18i. Review cycles are derived per target from recorded reviews
+bash "$GATE" init --root "$REPO5" --task "Cycles" --stakes standard --tier 4 >/dev/null
+rr() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --blockers 1 "$@"; }
+rr --target blueprint --verdict blocked >/dev/null
+rr --target blueprint --verdict clean >/dev/null
+rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict clean >/dev/null
+check "one cycle per target counts as 1, not 2" "1" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
+rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict blocked >/dev/null
+check "blocked passes followed by a later pass count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
+check "budgets_ok while the last pass is pending" "true" "$(bash "$GATE" next --root "$REPO5" | jq -r '.budgets_ok')"
+bash "$GATE" init --root "$REPO5" --task "Andon" --stakes standard --tier 2 >/dev/null
+rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict blocked >/dev/null
+out=$(rr --target impl --verdict blocked 2>&1); rc=$?
+check "third blocked pass is still recorded" "0" "$rc"
+check_contains "third blocked pass prints the Andon line" "Factory: impl review still blocked after 2 fix cycles" "$out"
+check_contains "Andon line names the next step" "Next: stop and escalate to the user" "$out"
+check "third blocked pass is stored" "3" "$(jq -r '.reviews | length' "$REPO5/.factory/state.json")"
+
+# 18j. advance --bump review_cycles is ignored with a note; --step still applies
+out=$(bash "$GATE" advance --root "$REPO5" --step build --bump review_cycles 2>&1 >/dev/null); rc=$?
+check "advance --bump review_cycles still exits 0" "0" "$rc"
+check_contains "ignored bump explains itself" "--bump review_cycles was ignored" "$out"
+check_contains "ignored bump names the next step" "Next: nothing to do" "$out"
+check "ignored bump leaves the derived count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
+check "advance still moves the cursor" "build" "$(jq -r '.current_step' "$REPO5/.factory/state.json")"
 
 echo "---"
 echo "Passed: $pass  Failed: $fail"

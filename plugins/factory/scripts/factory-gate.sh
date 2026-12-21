@@ -4,13 +4,20 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|record-review|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
 [ $# -ge 1 ] || usage
 SUBCMD="$1"
 shift
+GATE_SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+
+# One-line refusal: what is wrong (why), then the command or action that fixes it.
+refuse() {
+  echo "Factory: $1. Next: $2." >&2
+  exit 1
+}
 
 require_jq() {
   command -v jq >/dev/null 2>&1 || { echo "factory-gate: jq is required" >&2; exit 1; }
@@ -293,6 +300,10 @@ cmd_advance() {
   root=$(resolve_root "$root_arg")
   state_file="$root/.factory/state.json"
   [ -f "$state_file" ] || { echo "No active work order" >&2; exit 1; }
+  if [ "$bump" = "review_cycles" ]; then
+    echo "Note: review cycles are counted from record-review, so --bump review_cycles was ignored. Next: nothing to do; the gate counted this pass when it was recorded." >&2
+    bump=""
+  fi
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
   jq --arg step "$step" --arg bump "$bump" --arg now "$now" '
@@ -300,8 +311,7 @@ cmd_advance() {
       .completed_steps = ((.completed_steps + [.current_step]) | unique) |
       .current_step = $step
     else . end) |
-    (if $bump == "review_cycles" then .review_cycles += 1
-     elif $bump == "ci_cycles" then .ci_cycles += 1
+    (if $bump == "ci_cycles" then .ci_cycles += 1
      elif $bump == "push_count" then .push_count += 1
      elif $bump == "flake_reruns" then .flake_reruns = ((.flake_reruns // 0) + 1)
      else . end) |
@@ -498,9 +508,104 @@ cmd_stamp_clean() {
   echo "stamp-clean: clean stamp written for tree $cur_tree on $cur_branch."
 }
 
+brief_file_for() {
+  case "$1" in
+    impl) echo "inspect-prompt.md" ;;
+    blueprint) echo "redline-prompt.md" ;;
+    *) echo "" ;;
+  esac
+}
+
+BRIEF_MARKER='## Task context (yours: brief keeps everything below this line when it re-pins)'
+
+cmd_brief() {
+  local root_arg="$PWD" target="" out=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      --target) target="$2"; shift 2 ;;
+      --out) out="$2"; shift 2 ;;
+      *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  local root file again
+  root=$(cd "$(resolve_root "$root_arg")" && pwd -P)
+  [ -n "$(brief_file_for "$target")" ] || \
+    refuse "unknown brief target '$target' (a brief is for an implementation or a blueprint review)" \
+      "re-run with --target impl or --target blueprint"
+  again="\"$GATE_SELF\" brief --root \"$root\" --target $target"
+  if [ -n "$out" ]; then
+    local out_dir
+    out_dir=$(cd "$(dirname "$out")" 2>/dev/null && pwd -P) || \
+      refuse "the --out directory $(dirname "$out") does not exist (brief writes one file and creates no directories)" \
+        "create that directory, or pass an --out path in an existing directory outside the repository"
+    file="$out_dir/$(basename "$out")"
+    case "$file" in
+      "$root"/*) refuse "--out $file is inside the repository (the brief would dirty the tree)" \
+        "pass an --out path outside $root, such as a scratch or temp directory" ;;
+    esac
+    again="$again --out \"$file\""
+  elif [ -f "$root/.factory/state.json" ]; then
+    file="$root/.factory/$(brief_file_for "$target")"
+  else
+    refuse "no active work order in $root (brief writes into .factory/ only inside one)" \
+      "re-run with --out <file outside the repository> for a standalone review"
+  fi
+  if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ]; then
+    refuse "the working tree has uncommitted changes (a brief pins a commit)" \
+      "commit or discard the changes, then run $again"
+  fi
+
+  local head base merge_base context=""
+  head=$(git -C "$root" rev-parse HEAD)
+  base=""
+  [ -f "$root/.factory/state.json" ] && base=$(jq -r '.base // ""' "$root/.factory/state.json")
+  [ -n "$base" ] || base=$(default_branch_for "$root")
+  merge_base=$(git -C "$root" merge-base "$base" HEAD 2>/dev/null \
+    || git -C "$root" merge-base "origin/$base" HEAD 2>/dev/null || echo "unknown")
+  if [ -f "$file" ]; then
+    if grep -qxF "$BRIEF_MARKER" "$file"; then
+      context=$(awk -v m="$BRIEF_MARKER" 'found { print } $0 == m { found = 1 }' "$file")
+    else
+      # A hand-written brief from before this command: keep it as context, minus its pin lines.
+      context=$(grep -vE '^(Pinned HEAD|Base|Merge base): ' "$file" || true)
+    fi
+  fi
+
+  local tmp="$file.tmp.$$"
+  {
+    echo "# Read-only $target review brief (written by factory-gate brief; re-run it to re-pin)"
+    echo
+    echo "Read-only review worker — do not resume any work order or invoke plugin skills."
+    echo "FACTORY_SUPPRESS_SESSION_START: 1"
+    echo
+    echo "Pinned HEAD: $head"
+    echo "Base: $base"
+    echo "Merge base: $merge_base"
+    [ "$target" = "blueprint" ] && [ -f "$root/.factory/spec.md" ] && echo "Blueprint: .factory/spec.md"
+    [ -f "$root/AGENTS.md" ] && echo "Repository rules: AGENTS.md"
+    echo
+    echo "## Rules"
+    echo
+    echo "- Review the pinned commit. Do not edit files, stage, commit, push, invoke skills or dispatch other agents."
+    if [ "$target" = "impl" ]; then
+      echo "- You may run read-only validation by name: the project's validate command, unit tests, linters and type checks. Do not run commands that change live state (deploy, apply, migrate, publish, push), even when they share a CLI with validation."
+    else
+      echo "- Read the blueprint and the code it cites. Do not run commands that change any state."
+    fi
+    echo "- Read the surrounding source before reporting. Keep a finding only if another qualified engineer reading the same change would flag it independently, and cite file:line evidence for it."
+    echo "- Report blocking findings first, then Nit: items, then a one-word verdict: clean or blocked."
+    echo
+    echo "$BRIEF_MARKER"
+    [ -n "$context" ] && printf '%s\n' "$context"
+  } > "$tmp"
+  mv "$tmp" "$file"
+  echo "brief: wrote $file pinned at $head."
+}
+
 cmd_record_review() {
   require_jq
-  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0"
+  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0" inline="false"
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
@@ -508,6 +613,7 @@ cmd_record_review() {
       --provider) provider="$2"; shift 2 ;;
       --verdict) verdict="$2"; shift 2 ;;
       --blockers) blockers="$2"; shift 2 ;;
+      --inline) inline="true"; shift ;;
       *) shift ;;
     esac
   done
@@ -516,16 +622,39 @@ cmd_record_review() {
   state_file="$root/.factory/state.json"
   # Standalone reviews outside an active work order exit 0 cleanly without mutating state.
   [ -f "$state_file" ] || exit 0
-  head=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
-  tree=$(git -C "$root" rev-parse 'HEAD^{tree}' 2>/dev/null || echo "")
+  if [ "$inline" = "true" ]; then
+    head=$(git -C "$root" rev-parse HEAD 2>/dev/null || echo "")
+  else
+    local brief_name
+    brief_name=$(brief_file_for "$target")
+    head=""
+    [ -n "$brief_name" ] && head=$(sed -n 's/^Pinned HEAD: //p' "$root/.factory/$brief_name" 2>/dev/null | head -n 1 || true)
+    [ -n "$head" ] || refuse "no pinned brief for the $target review (a recorded review must name the commit it covered)" \
+      "run \"$GATE_SELF\" brief --root \"$root\" --target $target before the review, or add --inline for an inline pass at the current HEAD"
+  fi
+  tree=$(git -C "$root" rev-parse "$head^{tree}" 2>/dev/null || echo "")
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
+  # Review cycles are derived: each blocked review of a target that a later review of the
+  # same target followed is one fix cycle. The budget applies per target; the stored count
+  # is the largest.
   jq --arg target "$target" --arg provider "$provider" --arg verdict "$verdict" \
      --argjson blockers "$blockers" --arg head "$head" --arg tree "$tree" --arg now "$now" \
-    '.reviews += [{target:$target,provider:$provider,verdict:$verdict,blockers:$blockers,head:$head,tree:$tree,at:$now}] | .updated_at = $now' \
+     --argjson inline "$inline" \
+    '.reviews += [{target:$target,provider:$provider,verdict:$verdict,blockers:$blockers,head:$head,tree:$tree,inline:$inline,at:$now}]
+     | .review_cycles = ([.reviews | group_by(.target)[] | (.[0:-1] | map(select(.verdict == "blocked")) | length)] | max // 0)
+     | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
-  echo "record-review: recorded $verdict $target review ($blockers blockers) from $provider."
+  echo "record-review: recorded $verdict $target review ($blockers blockers) from $provider at ${head:0:12}."
+  if [ "$verdict" = "blocked" ]; then
+    local prior max
+    prior=$(jq --arg t "$target" '[.reviews | map(select(.target == $t)) | .[0:-1][] | select(.verdict == "blocked")] | length' "$state_file")
+    max=$(jq -r '.max_review_cycles // 2' "$state_file")
+    if [ "$prior" -ge "$max" ]; then
+      echo "Factory: $target review still blocked after $prior fix cycles (the budget is $max). Next: stop and escalate to the user with the open blockers (Andon Cord)." >&2
+    fi
+  fi
 }
 
 cmd_repin_inspect() {
@@ -539,6 +668,12 @@ cmd_repin_inspect() {
   local root prompt head tmp
   root=$(resolve_root "$root_arg")
   prompt="$root/.factory/inspect-prompt.md"
+  # Alias for one release: a gate-written brief is re-pinned by brief itself.
+  if grep -qxF "$BRIEF_MARKER" "$prompt" 2>/dev/null; then
+    cmd_brief --root "$root" --target impl >/dev/null
+    git -C "$root" rev-parse HEAD
+    return 0
+  fi
   if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ]; then
     echo "repin-inspect: working tree is not clean — commit the fix before re-pinning." >&2
     exit 1
@@ -861,6 +996,7 @@ case "$SUBCMD" in
   stamp-begin) cmd_stamp_begin "$@" ;;
   stamp-clean) cmd_stamp_clean "$@" ;;
   stamp-fail) cmd_stamp_fail "$@" ;;
+  brief) cmd_brief "$@" ;;
   record-review) cmd_record_review "$@" ;;
   repin-inspect) cmd_repin_inspect "$@" ;;
   check-cmd) cmd_check_cmd "$@" ;;
