@@ -512,12 +512,31 @@ check_contains "blueprint brief names the spec" "Blueprint: .factory/spec.md" "$
 
 # 18g. record-review records the pinned commit, not the current HEAD
 echo "5" >> "$REPO5/x.txt" && git -C "$REPO5" commit -qam "after review"
-bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 >/dev/null
+bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 --head "$PIN3" >/dev/null
 check "record-review records the pinned HEAD" "$PIN3" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
 check "pinned review is not inline" "false" "$(jq -r '.reviews[-1].inline' "$REPO5/.factory/state.json")"
 bash "$GATE" record-review --root "$REPO5" --target impl --inline --provider claude --verdict clean --blockers 0 >/dev/null
 check "--inline records the current HEAD" "$(git -C "$REPO5" rev-parse HEAD)" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
 check "--inline is recorded" "true" "$(jq -r '.reviews[-1].inline' "$REPO5/.factory/state.json")"
+
+# 18g2. A verdict counts only for the commit the reviewer was given, even when brief ran again since
+bash "$GATE" brief --root "$REPO5" --target impl >/dev/null
+PIN4=$(git -C "$REPO5" rev-parse HEAD)
+before5=$(jq '.reviews | length' "$REPO5/.factory/state.json")
+out=$(bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 --head "$PIN3" 2>&1); rc=$?
+check "a verdict on the commit before a re-pin refuses" "1" "$rc"
+check_contains "re-pin refusal names both commits" "the reviewer covered ${PIN3:0:12}, but the brief now pins ${PIN4:0:12}" "$out"
+check_contains "re-pin refusal names the fix" "Next: have the reviewer review $PIN4 from" "$out"
+check "a refused verdict credits no commit" "$before5" "$(jq '.reviews | length' "$REPO5/.factory/state.json")"
+for bad5 in "" HEAD "${PIN4:0:4}"; do
+  out=$(bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 ${bad5:+--head "$bad5"} 2>&1); rc=$?
+  check "record-review with head '$bad5' refuses" "1" "$rc"
+  check_contains "head '$bad5' refusal names the fix" "Next: add --head <the commit SHA the reviewer named in its verdict>" "$out"
+done
+check "refused heads credit no commit" "$before5" "$(jq '.reviews | length' "$REPO5/.factory/state.json")"
+bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 --head "${PIN4:0:12}" >/dev/null 2>&1
+check "a short SHA of the pinned commit is accepted" "$PIN4" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
+check_contains "brief asks the reviewer to name the commit" "with the full SHA you reviewed" "$(cat "$BRIEF")"
 
 # 18h. record-review without a brief refuses and names both fixes
 rm -f "$REPO5/.factory/inspect-prompt.md"

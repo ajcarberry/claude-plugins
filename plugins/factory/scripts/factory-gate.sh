@@ -639,7 +639,7 @@ cmd_brief() {
       echo "- Read the blueprint and the code it cites. Do not run commands that change any state."
     fi
     echo "- Read the surrounding source before reporting. Keep a finding only if another qualified engineer reading the same change would flag it independently, and cite file:line evidence for it."
-    echo "- Report blocking findings first, then Nit: items, then a one-word verdict: clean or blocked."
+    echo "- Report blocking findings first, then Nit: items, then a one-word verdict: clean or blocked, with the full SHA you reviewed."
     echo
     echo "$BRIEF_MARKER"
     [ -n "$context" ] && printf '%s\n' "$context"
@@ -653,7 +653,7 @@ cmd_brief() {
 
 cmd_record_review() {
   require_jq
-  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0" inline="false"
+  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0" inline="false" given=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
@@ -661,6 +661,7 @@ cmd_record_review() {
       --provider) provider="$2"; shift 2 ;;
       --verdict) verdict="$2"; shift 2 ;;
       --blockers) blockers="$2"; shift 2 ;;
+      --head) given="$2"; shift 2 ;;
       --inline) inline="true"; shift ;;
       *) shift ;;
     esac
@@ -679,6 +680,17 @@ cmd_record_review() {
     [ -n "$brief_name" ] && head=$(sed -n 's/^Pinned HEAD: //p' "$root/.factory/$brief_name" 2>/dev/null | head -n 1 || true)
     [ -n "$head" ] || refuse "no pinned brief for the $target review (a recorded review must name the commit it covered)" \
       "run \"$GATE_SELF\" brief --root \"$root\" --target $target before the review, or add --inline for an inline pass at the current HEAD"
+    # brief may have re-pinned since the review started, so the verdict must name its own commit.
+    case "$given" in
+      ""|*[!0-9a-f]*|?|??|???|????|?????|??????)
+        refuse "the verdict names no commit SHA (it counts only for the commit the reviewer was given)" \
+          "add --head <the commit SHA the reviewer named in its verdict>, or --inline for an inline pass at the current HEAD" ;;
+    esac
+    case "$head" in
+      "$given"*) ;;
+      *) refuse "the reviewer covered ${given:0:12}, but the brief now pins ${head:0:12} (a verdict counts only for the commit the reviewer was given)" \
+           "have the reviewer review $head from $root/.factory/$brief_name, then record that verdict with --head $head" ;;
+    esac
   fi
   tree=$(git -C "$root" rev-parse "$head^{tree}" 2>/dev/null || echo "")
   now=$(iso_now)
@@ -764,7 +776,7 @@ require_publishable() {
     last_head=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .head // ""' "$state_file")
     prior=$(jq '[.reviews[]? | select(.target == "impl")] | .[0:-1] | map(select(.verdict == "blocked")) | length' "$state_file")
     max=$(jq -r '.max_review_cycles // 2' "$state_file")
-    brief_fix="run \"$GATE_SELF\" brief --root \"$root\" --target impl, review that commit, then record-review (or record-review --inline for an inline pass)"
+    brief_fix="run \"$GATE_SELF\" brief --root \"$root\" --target impl, review that commit, then record-review with --head <that commit> (or record-review --inline for an inline pass)"
     if [ -z "$last_verdict" ]; then
       refuse "no implementation review is recorded ($cmd publishes reviewed code only)" "$brief_fix"
     elif [ "$last_verdict" = "blocked" ] && [ "$prior" -ge "$max" ]; then
