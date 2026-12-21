@@ -18,7 +18,7 @@ Box and label the validated, inspected commit onto the remote, watch CI, and han
    - Open it: `"<gate>" pr --root "<repo>" --title "<title>" --body-file "<repo>/.factory/pr-body.md"`. It decides draft or ready.
 4. **CI Watch & Bounded Self-Heal (<=2 cycles):**
    - Wait briefly for checks to register, then inspect `gh pr checks`. Treat empty check rollups on repos with configured workflows as `pending`/`unknown`, never green.
-   - On CI failure: read `gh run view --log-failed`, trace root cause (`references/root-cause.md`), increment `ci_cycles` (`"<gate>" advance --root "<repo>" --bump ci_cycles`), fix, commit, **re-run `procedures/08-validate.md` and `procedures/09-inspect.md`**, and push using Step 2. Escalate before weakening tests or modifying CI workflow files (unless verified by an independent reviewer), or if 2 CI cycles fail.
+   - On CI failure: read `gh run view --log-failed`, trace root cause (`references/root-cause.md`), increment `ci_cycles` (`"<gate>" advance --root "<repo>" --bump ci_cycles`), fix, commit, **re-run `procedures/08-validate.md` and `procedures/09-inspect.md`**, and push using Step 2. Escalate before weakening tests or modifying CI workflow files (unless verified by an independent reviewer), or when the gate refuses the `ci_cycles` bump.
 5. **Mode B — Open PR Exists (Adopted PR or Re-Entry on Feedback):**
    - **Adopted PR** (opened before this work order): push using Step 2, then run Step 4 (CI watch).
    - **PR body:** whenever validate/inspect ran since the body was last written (always on an adopted PR), rewrite `.factory/pr-body.md` with the Mode A sections (keep the author's Summary, replace `## Validation` and `## Inspection` with this run's results) and run the Mode A `pr` command without `--title`.
