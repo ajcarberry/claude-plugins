@@ -9,7 +9,7 @@ disable-model-invocation: true
 
 # Commit — Standalone Atomic Packaging
 
-Follow the `commit-conventions` skill for atomicity and message style. This skill runs the interactive local commit workflow and **never pushes**.
+Follow the `commit-conventions` skill for atomicity, message style and Project Overrides (shell rules). This skill runs the interactive local commit workflow and **never pushes**.
 
 ## Workflow
 

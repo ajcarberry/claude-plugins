@@ -39,7 +39,7 @@ Keep a finding only if another qualified engineer reading the same diff and proj
 - Issues already covered by lint/typecheck/tests
 - Unverified speculation (reviewers must read surrounding source files before reporting)
 
-Classify surviving items as **`blocking`** (incorrect behavior, data loss, security flaw, broken contract, project-rule violation) or **`nit`** (prefixed `Nit:`, carried to PR body).
+Classify surviving items as **`blocking`** (incorrect behavior, data loss, security flaw, broken contract, project-rule violation) or **`nit`** (prefixed `Nit:`, carried to PR body by default, or fixed or dropped under a `fix-or-drop` nit policy — see `commit-conventions`, Project Overrides).
 
 ## Disagreement & Arbiter Policy
 
