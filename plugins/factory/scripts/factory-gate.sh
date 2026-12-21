@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|pr|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -689,6 +689,49 @@ cmd_repin_inspect() {
   echo "$head"
 }
 
+# Checks shared by the commands that publish: mode, branch, stamp, and a clean review at HEAD.
+# $4 is the command to run again, as shown in a Next: line.
+require_publishable() {
+  local root="$1" state_file="$2" cmd="$3" again="$4"
+  local mode branch cur_branch version
+  mode=$(jq -r '.mode // "full"' "$state_file")
+  branch=$(jq -r '.branch' "$state_file")
+  version=$(jq -r '.version // 1 | tonumber? // 1' "$state_file")
+  cur_branch=$(current_branch_of "$root")
+
+  case "$mode" in
+    local-only|plan-only)
+      refuse "mode is $mode (the user asked for nothing to be published)" \
+        "ask the user before publishing; if they agree, start a new order with --mode no-auto-ship" ;;
+  esac
+  [ "$cur_branch" = "$branch" ] || refuse "on branch $cur_branch, but the work order is for $branch ($cmd publishes the order's branch only)" \
+    "git switch $branch, or start a new work order for $cur_branch"
+  check_stamp_fresh "$root" || refuse "the validation stamp does not match this tree ($cmd publishes validated code only)" \
+    "run validation (procedures/08-validate.md), which writes a fresh stamp, then run $again"
+
+  if [ "$version" -ge 2 ]; then
+    local head last_verdict last_head prior max brief_fix
+    head=$(git -C "$root" rev-parse HEAD)
+    last_verdict=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .verdict // ""' "$state_file")
+    last_head=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .head // ""' "$state_file")
+    prior=$(jq '[.reviews[]? | select(.target == "impl")] | .[0:-1] | map(select(.verdict == "blocked")) | length' "$state_file")
+    max=$(jq -r '.max_review_cycles // 2' "$state_file")
+    brief_fix="run \"$GATE_SELF\" brief --root \"$root\" --target impl, review that commit, then record-review (or record-review --inline for an inline pass)"
+    if [ -z "$last_verdict" ]; then
+      refuse "no implementation review is recorded ($cmd publishes reviewed code only)" "$brief_fix"
+    elif [ "$last_verdict" = "blocked" ] && [ "$prior" -ge "$max" ]; then
+      refuse "the latest impl review is blocked after $prior fix cycles (the budget is $max)" \
+        "stop and escalate to the user with the open blockers (Andon Cord)"
+    elif [ "$last_verdict" != "clean" ]; then
+      refuse "the latest impl review is $last_verdict ($cmd publishes reviewed code only)" \
+        "fix the blockers, validate, then $brief_fix"
+    elif [ "$last_head" != "$head" ]; then
+      refuse "the latest clean impl review covers ${last_head:0:12}, not the current HEAD ${head:0:12} (commits after a review need their own pass)" \
+        "$brief_fix"
+    fi
+  fi
+}
+
 cmd_push() {
   require_jq
   local root_arg="$PWD" force="false"
@@ -705,48 +748,15 @@ cmd_push() {
   [ -f "$state_file" ] || refuse "no active work order in $root (push applies a work order's checks)" \
     "push with git push only if the user asked for it; inside the factory, start a work order first"
 
-  local mode branch cur_branch version push_count max_pushes again
-  mode=$(jq -r '.mode // "full"' "$state_file")
+  local branch push_count max_pushes again
   branch=$(jq -r '.branch' "$state_file")
-  version=$(jq -r '.version // 1 | tonumber? // 1' "$state_file")
   push_count=$(jq -r '.push_count // 0' "$state_file")
   max_pushes=$(jq -r '.max_pushes // 6' "$state_file")
-  cur_branch=$(current_branch_of "$root")
   again="\"$GATE_SELF\" push --root \"$root\""
   local force_again="$again --force-with-lease"
   [ "$force" = "false" ] || again="$force_again"
 
-  case "$mode" in
-    local-only|plan-only)
-      refuse "mode is $mode (the user asked for nothing to be published)" \
-        "ask the user before publishing; if they agree, start a new order with --mode no-auto-ship" ;;
-  esac
-  [ "$cur_branch" = "$branch" ] || refuse "on branch $cur_branch, but the work order is for $branch (push publishes the order's branch only)" \
-    "git switch $branch, or start a new work order for $cur_branch"
-  check_stamp_fresh "$root" || refuse "the validation stamp does not match this tree (push publishes validated code only)" \
-    "run validation (procedures/08-validate.md), which writes a fresh stamp, then run $again"
-
-  if [ "$version" -ge 2 ]; then
-    local head last_verdict last_head prior max brief_fix
-    head=$(git -C "$root" rev-parse HEAD)
-    last_verdict=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .verdict // ""' "$state_file")
-    last_head=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .head // ""' "$state_file")
-    prior=$(jq '[.reviews[]? | select(.target == "impl")] | .[0:-1] | map(select(.verdict == "blocked")) | length' "$state_file")
-    max=$(jq -r '.max_review_cycles // 2' "$state_file")
-    brief_fix="run \"$GATE_SELF\" brief --root \"$root\" --target impl, review that commit, then record-review (or record-review --inline for an inline pass)"
-    if [ -z "$last_verdict" ]; then
-      refuse "no implementation review is recorded (push publishes reviewed code only)" "$brief_fix"
-    elif [ "$last_verdict" = "blocked" ] && [ "$prior" -ge "$max" ]; then
-      refuse "the latest impl review is blocked after $prior fix cycles (the budget is $max)" \
-        "stop and escalate to the user with the open blockers (Andon Cord)"
-    elif [ "$last_verdict" != "clean" ]; then
-      refuse "the latest impl review is $last_verdict (push publishes reviewed code only)" \
-        "fix the blockers, validate, then $brief_fix"
-    elif [ "$last_head" != "$head" ]; then
-      refuse "the latest clean impl review covers ${last_head:0:12}, not the current HEAD ${head:0:12} (commits after a review need their own pass)" \
-        "$brief_fix"
-    fi
-  fi
+  require_publishable "$root" "$state_file" push "$again"
 
   [ "$push_count" -lt "$max_pushes" ] || refuse "the push budget is used up ($push_count of $max_pushes pushes)" \
     "stop and escalate to the user (Andon Cord)"
@@ -777,6 +787,101 @@ cmd_push() {
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
   echo "push: pushed $branch at ${head_now:0:12} to origin ($((push_count + 1)) of $max_pushes pushes)."
+}
+
+cmd_pr() {
+  require_jq
+  local root_arg="$PWD" title="" body=""
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      --title) title="$2"; shift 2 ;;
+      --body-file) body="$2"; shift 2 ;;
+      *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  local root state_file
+  root=$(resolve_root "$root_arg")
+  state_file="$root/.factory/state.json"
+  [ -f "$state_file" ] || refuse "no active work order in $root (pr applies a work order's checks)" \
+    "open the pull request with gh only if the user asked for it; inside the factory, start a work order first"
+
+  local again="\"$GATE_SELF\" pr --root \"$root\" with the same --title and --body-file"
+  require_publishable "$root" "$state_file" pr "$again"
+  local head last_pushed
+  head=$(git -C "$root" rev-parse HEAD)
+  last_pushed=$(jq -r '.last_pushed // ""' "$state_file")
+  [ "$last_pushed" = "$head" ] || refuse "push has not published the current HEAD ${head:0:12} (the pull request would describe other code)" \
+    "run \"$GATE_SELF\" push --root \"$root\", then run $again"
+
+  local section missing=""
+  [ -f "$body" ] || refuse "no body file at '$body' (the pull request body is read from a file)" \
+    "write the body to a file with ## Summary, ## Validation and ## Inspection, then run \"$GATE_SELF\" pr --root \"$root\" --title \"<title>\" --body-file \"<file>\""
+  body="$(cd "$(dirname "$body")" && pwd -P)/$(basename "$body")"
+  for section in Summary Validation Inspection; do
+    grep -q "^## $section[[:space:]]*$" "$body" || missing="${missing:+$missing, }## $section"
+  done
+  [ -z "$missing" ] || refuse "the body has no $missing heading (readers need what changed, how it was validated and who reviewed it)" \
+    "add $missing to $body, then run $again"
+
+  command -v gh >/dev/null 2>&1 || refuse "gh is not installed (pr opens the pull request with it)" \
+    "ask the user to install gh and run gh auth login, then run $again"
+  # Only gh's own "no pull requests found" means there is none; any other failure stops here.
+  local err_file="$root/.factory/gh-error.$$" pr_json err number="" url=""
+  if ! pr_json=$(cd "$root" && gh pr view --json number,url,state,author 2>"$err_file"); then
+    err=$(cat "$err_file")
+    rm -f "$err_file"
+    case "$err" in
+      *"no pull requests found"*) pr_json='{}' ;;
+      *) echo "$err" >&2
+         refuse "could not look up the branch's pull request (it may exist or belong to someone else)" \
+           "fix the cause shown above, then run $again" ;;
+    esac
+  fi
+  rm -f "$err_file"
+
+  local done_line
+  if [ "$(printf '%s' "$pr_json" | jq -r '.state // ""')" = "OPEN" ]; then
+    local author gh_user
+    number=$(printf '%s' "$pr_json" | jq -r '.number')
+    url=$(printf '%s' "$pr_json" | jq -r '.url')
+    author=$(printf '%s' "$pr_json" | jq -r '.author.login')
+    gh_user=$(gh api user --jq '.login' 2>/dev/null) || gh_user=""
+    [ -n "$gh_user" ] || refuse "could not tell which GitHub user you are (PR $number may belong to someone else)" \
+      "run gh auth status and fix what it reports, then run $again"
+    [ "$author" = "$gh_user" ] || refuse "PR $number belongs to $author, not $gh_user (its body is theirs to change)" \
+      "ask the user before touching it"
+    set -- --body-file "$body"
+    [ -z "$title" ] || set -- "$@" --title "$title"
+    (cd "$root" && gh pr edit "$number" "$@" >&2) || \
+      refuse "gh pr edit failed (PR $number was not updated)" "fix the cause shown above, then run $again"
+    done_line="pr: updated PR $number ($url)."
+  else
+    [ -n "$title" ] || refuse "no title (this branch has no open pull request, so pr opens one)" \
+      "run \"$GATE_SELF\" pr --root \"$root\" --body-file \"$body\" again with --title \"<title>\""
+    local base stakes mode kind="PR"
+    base=$(jq -r '.base' "$state_file")
+    stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
+    mode=$(jq -r '.mode // "full"' "$state_file")
+    set -- --base "$base" --title "$title" --body-file "$body"
+    if [ "$mode" = "no-auto-ship" ] || ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
+      set -- "$@" --draft
+      kind="draft PR"
+    fi
+    url=$(cd "$root" && gh pr create "$@") || \
+      refuse "gh pr create failed (no pull request was recorded)" "fix the cause shown above, then run $again"
+    url=$(printf '%s\n' "$url" | grep -oE 'https://[^ ]+/pull/[0-9]+' | tail -n 1 || true)
+    number="${url##*/}"
+    [ -n "$number" ] || refuse "gh pr create printed no pull request URL (its number was not recorded)" \
+      "run $again, which finds the pull request if it was opened"
+    done_line="pr: opened $kind $number ($url)."
+  fi
+
+  local tmp="$state_file.tmp.$$"
+  jq --argjson number "$number" --arg now "$(iso_now)" '.pr_number = $number | .updated_at = $now' \
+    "$state_file" > "$tmp"
+  mv "$tmp" "$state_file"
+  echo "$done_line"
 }
 
 parse_cmd_actions() {
@@ -1089,6 +1194,7 @@ case "$SUBCMD" in
   brief) cmd_brief "$@" ;;
   record-review) cmd_record_review "$@" ;;
   push) cmd_push "$@" ;;
+  pr) cmd_pr "$@" ;;
   repin-inspect) cmd_repin_inspect "$@" ;;
   check-cmd) cmd_check_cmd "$@" ;;
   session-start) cmd_session_start "$@" ;;
