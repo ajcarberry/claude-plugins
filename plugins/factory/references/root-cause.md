@@ -11,7 +11,7 @@ A fix without a stated root cause is a guess. Before editing code to fix an unex
 
 ## The 3-Strikes Andon Cord
 
-Three failed fix attempts on the same failure mean your mental model of the system is wrong. **Stop.** Do not attempt a fourth variation — re-trace from scratch, escalate the work order's diagnosis, or surface what you observed and ask the user.
+Three failed fix attempts on the same failure mean your mental model of the system is wrong. **Stop.** Do not attempt a fourth variation: re-trace from scratch without editing (at the `deep` tier, `references/tiers.md`), then surface what you observed and ask the user.
 
 ## Anti-Rationalization Checks
 
