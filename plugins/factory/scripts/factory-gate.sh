@@ -772,6 +772,8 @@ cmd_push() {
     remote_default=$(git -C "$root" ls-remote --symref origin HEAD) || \
       refuse "could not ask origin for its default branch (which is never force-pushed)" "fix the cause shown above, then run $again"
     remote_default=$(printf '%s\n' "$remote_default" | sed -n 's|^ref: refs/heads/\(.*\)[[:space:]]HEAD$|\1|p')
+    [ -n "$remote_default" ] || refuse "origin names no default branch (which is never force-pushed)" \
+      "ask the user to set a default branch on origin, then run $again"
     if [ "$branch" = "$(jq -r '.base // ""' "$state_file")" ] || [ "$branch" = "$remote_default" ]; then
       refuse "--force-with-lease would rewrite $branch (it is the base or default branch, which others build on)" \
         "move the commits to a feature branch and start a new work order for it"

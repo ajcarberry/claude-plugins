@@ -680,6 +680,7 @@ rebase6() {
   echo "$1" > "$REPO6/base-$1.txt" && git -C "$REPO6" add "base-$1.txt" && git -C "$REPO6" commit -q -m "base $1"
   git -C "$REPO6" checkout -q feat/push && git -C "$REPO6" rebase -q main 2>/dev/null
 }
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
 rebase6 one
 stamp6; review6 clean
@@ -768,6 +769,14 @@ check "force push refuses when the default branch is unknown" "1" "$rc"
 check_contains "unknown-default refusal says so" "could not ask origin for its default branch" "$out"
 check_contains "unknown-default refusal names the fix" "Next: fix the cause shown above, then run \"$GATE\" push" "$out"
 git -C "$REPO6" remote set-url origin "$ORIGIN6"
+for head6 in detached missing; do
+  git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/no-such-branch
+  [ "$head6" = "missing" ] || git -C "$ORIGIN6" update-ref --no-deref HEAD "$before6"
+  out=$(force6); rc=$?
+  check "force push refuses when origin's HEAD is $head6" "1" "$rc"
+  check_contains "$head6 HEAD refusal names the fix" "Next: ask the user to set a default branch on origin, then run \"$GATE\" push" "$out"
+  check "$head6 HEAD refusal leaves the remote alone" "$before6" "$(remote6)"
+done
 git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
 out=$(force6); rc=$?
 check "the same force push succeeds on a branch that is not the default" "0" "$rc"
