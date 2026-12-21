@@ -188,6 +188,10 @@ cmd_init() {
   local root
   root=$(resolve_root "$root_arg")
   migrate_legacy "$root"
+  if [ -f "$root/.factory/state.json" ]; then
+    refuse "$root already has a work order, at step $(jq -r '"\(.current_step) on \(.branch)"' "$root/.factory/state.json") (init would replace it)" \
+      "finish it, or run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\" to close it, then run init again"
+  fi
   ensure_exclude "$root"
   mkdir -p "$root/.factory"
 
@@ -198,15 +202,6 @@ cmd_init() {
   order_id="$(date -u +%Y%m%dT%H%M%SZ)-$$"
 
   local state_file="$root/.factory/state.json"
-  if [ -f "$state_file" ]; then
-    local existing_floor existing_rank
-    existing_floor=$(jq -r '.stakes_floor // .stakes // "low"' "$state_file")
-    existing_rank=$(stakes_rank "$existing_floor")
-    if [ "$rank" -lt "$existing_rank" ]; then
-      stakes="$existing_floor"
-      rank="$existing_rank"
-    fi
-  fi
   if [ "$stakes" = "high" ] && [ "$tier" -lt 4 ]; then
     tier="4"
   fi

@@ -305,6 +305,7 @@ nxt_end=$(bash "$GATE" next --root "$REPO3")
 check "next at terminal step ship is done" "done" "$(echo "$nxt_end" | jq -r '.next_step')"
 
 # 14b. set-stakes high rebuilds route to include blueprint & redline
+bash "$GATE" clean --root "$REPO3"
 bash "$GATE" init --root "$REPO3" --task "Promote stakes" --stakes standard --tier 2 >/dev/null
 bash "$GATE" set-stakes --root "$REPO3" --stakes high >/dev/null
 check "set-stakes high rebuilds route with spike" "spike" "$(bash "$GATE" next --root "$REPO3" | jq -r '.next_step')"
@@ -319,6 +320,7 @@ bash "$GATE" clean --root "$REPO3" >/dev/null
 mkdir -p "$REPO3/.agents"
 printf '{"auto_ship":false}\n' > "$REPO3/.agents/factory.json"
 git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "disable auto_ship"
+bash "$GATE" clean --root "$REPO3"
 bash "$GATE" init --root "$REPO3" --task "Std auto_ship check" --stakes standard --tier 2 >/dev/null
 bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
 bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
@@ -359,6 +361,7 @@ check "detached HEAD validation stamp_fresh is true" "true" \
 git -C "$REPO3" checkout -q feat/qa
 
 # 14h. real Orca worker preamble ("Your task ID is ...") suppresses SessionStart on AGY & Claude
+bash "$GATE" clean --root "$REPO3"
 bash "$GATE" init --root "$REPO3" --task "Worker test" --stakes standard --tier 2 >/dev/null
 agy_real_worker=$(jq -n --arg cwd "$REPO3" '{cwd:$cwd,hookEventName:"SessionStart",lastUserInput:"Your task ID is task_abc. Do read-only review."}' | bash "$AGY_HOOK")
 check "AGY SessionStart suppressed for real Orca preamble" "{}" "$agy_real_worker"
@@ -397,19 +400,31 @@ git -C "$REPO4" checkout -q -b feat/budget
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 check "init creates empty log.md (#19)" "yes" "$([ -f "$REPO4/.factory/log.md" ] && [ ! -s "$REPO4/.factory/log.md" ] && echo yes || echo no)"
 echo "kept" > "$REPO4/.factory/log.md"
+state4=$(cat "$REPO4/.factory/state.json")
+out=$(bash "$GATE" init --root "$REPO4" --task "Other" --stakes standard --tier 2 2>&1); rc=$?
+check "init over an existing order refuses" "1" "$rc"
+check_contains "init refusal names the order it would replace" "already has a work order, at step order on feat/budget" "$out"
+check_contains "init refusal names the fix" "Next: finish it, or run \"$GATE\" archive --root" "$out"
+check_contains "init refusal names clean" "&& \"$GATE\" clean --root" "$out"
+check "a refused init leaves the state alone" "$state4" "$(cat "$REPO4/.factory/state.json")"
+check "a refused init leaves the log alone" "kept" "$(cat "$REPO4/.factory/log.md")"
+bash "$GATE" set-stakes --root "$REPO4" --stakes high >/dev/null
+bash "$GATE" archive --root "$REPO4" >/dev/null && bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
-check "re-init keeps existing log.md" "kept" "$(cat "$REPO4/.factory/log.md")"
+check "a new order does not inherit the last one's stakes floor" "standard" "$(jq -r '.stakes_floor' "$REPO4/.factory/state.json")"
 for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
 bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0 >/dev/null
 check "second cycle ended clean keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
 for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
 check "a third review cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
 check "second CI cycle keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
 check "a third CI cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
+bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 for _ in 1 2 3 4 5 6; do bash "$GATE" advance --root "$REPO4" --bump push_count >/dev/null; done
 check "sixth recorded push keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
@@ -417,6 +432,7 @@ check "sixth recorded push keeps budgets_ok true" "true" "$(bash "$GATE" next --
 # 16. no-auto-ship mode reports auto_ship_allowed false (#14)
 check "no-auto-ship status reports auto_ship_allowed false" "false" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.auto_ship_allowed')"
+bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 >/dev/null
 check "full mode status reports auto_ship_allowed true" "true" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.auto_ship_allowed')"
@@ -547,6 +563,7 @@ check_contains "no-brief refusal names brief command" "brief --root" "$out"
 check_contains "no-brief refusal names --inline" "--inline" "$out"
 
 # 18i. Review cycles are derived per target from recorded reviews
+bash "$GATE" clean --root "$REPO5"
 bash "$GATE" init --root "$REPO5" --task "Cycles" --stakes standard --tier 4 >/dev/null
 rr() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --blockers 1 "$@"; }
 rr --target blueprint --verdict blocked >/dev/null
@@ -558,6 +575,7 @@ rr --target impl --verdict blocked >/dev/null 2>&1
 rr --target impl --verdict blocked >/dev/null 2>&1
 check "blocked passes followed by a later pass count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
 check "budgets_ok while the last pass is pending" "true" "$(bash "$GATE" next --root "$REPO5" | jq -r '.budgets_ok')"
+bash "$GATE" clean --root "$REPO5"
 bash "$GATE" init --root "$REPO5" --task "Andon" --stakes standard --tier 2 >/dev/null
 rr --target impl --verdict blocked >/dev/null 2>&1
 rr --target impl --verdict blocked >/dev/null 2>&1
@@ -605,6 +623,7 @@ check "init writes version 2" "2" "$(jq -r '.version' "$ST6")"
 
 # 19c. local-only and plan-only orders refuse to push
 for m in local-only plan-only; do
+  bash "$GATE" clean --root "$REPO6"
   bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --mode "$m" >/dev/null
   stamp6; review6 clean
   out=$(push6); rc=$?
@@ -615,6 +634,7 @@ done
 check "refused pushes reach no remote" "none" "$(remote6)"
 
 # 19d. A different branch than the work order's refuses
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
 git -C "$REPO6" checkout -q -b feat/other
 stamp6; review6 clean
@@ -632,6 +652,7 @@ check "push with a stale stamp refuses" "1" "$rc"
 check_contains "stale-stamp refusal names the fix" "Next: run validation (procedures/08-validate.md)" "$out"
 
 # 19f. No review, a blocked review, or a review of an older commit refuses
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
 stamp6
 out=$(push6); rc=$?
@@ -657,6 +678,7 @@ check "push past the review budget refuses" "1" "$rc"
 check_contains "past-budget refusal is the Andon line" "Next: stop and escalate to the user" "$out"
 
 # 19h. Clean review at HEAD, fresh stamp: push succeeds, is counted and recorded
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
 stamp6; review6 clean
 out=$(push6); rc=$?
@@ -684,6 +706,7 @@ check "push at the budget refuses" "1" "$rc"
 check_contains "budget refusal names the fix" "Next: stop and escalate to the user" "$out"
 
 # 19k. Orders written before version 2 skip the review check
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
 jq '.version = 1' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
 stamp6
@@ -700,6 +723,7 @@ rebase6() {
   git -C "$REPO6" checkout -q feat/push && git -C "$REPO6" rebase -q main 2>/dev/null
 }
 git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
 rebase6 one
 stamp6; review6 clean
@@ -762,6 +786,7 @@ check "refused force pushes are not counted" "1" "$(jq -r '.push_count' "$ST6")"
 
 # 20f. The base branch is never force-pushed
 git -C "$REPO6" checkout -q main
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
 stamp6; review6 clean
 mainremote6=$(git -C "$ORIGIN6" rev-parse refs/heads/main)
@@ -772,6 +797,7 @@ check "base branch on the remote is unchanged" "$mainremote6" "$(git -C "$ORIGIN
 git -C "$REPO6" checkout -q feat/push
 
 # 20g. Nor is the remote's default branch, even when nothing local says which one that is
+bash "$GATE" clean --root "$REPO6"
 bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
 git -C "$REPO6" reset -q --hard origin/feat/push
 rebase6 three
@@ -841,7 +867,7 @@ gh7_reset() {
 open_pr7() { printf '{"number":%s,"url":"https://github.com/o/r/pull/%s","state":"%s","author":{"login":"%s"}}\n' "$1" "$1" "$2" "$3" > "$GH7/pr"; }
 gh7_log() { cat "$GH7/log" 2>/dev/null || echo none; }
 pr7() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" pr --root "$REPO7" "$@" 2>&1; }
-init7() { bash "$GATE" init --root "$REPO7" --task "PR" --base main --tier 2 "$@" >/dev/null; }
+init7() { bash "$GATE" clean --root "$REPO7"; bash "$GATE" init --root "$REPO7" --task "PR" --base main --tier 2 "$@" >/dev/null; }
 stamp7() { bash "$GATE" stamp-begin --root "$REPO7" >/dev/null && bash "$GATE" stamp-clean --root "$REPO7" >/dev/null; }
 review7() { bash "$GATE" record-review --root "$REPO7" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
 ready7() { stamp7; review7 clean; bash "$GATE" push --root "$REPO7" >/dev/null 2>&1; }
@@ -949,7 +975,6 @@ pr7 --title "T" --body-file "$BODY7" >/dev/null
 check_contains "high stakes opens a draft" "[--draft]" "$(gh7_log)"
 gh7_reset
 mkdir -p "$GH7/home/.agents" && echo '{"auto_ship":false}' > "$GH7/home/.agents/factory.json"
-bash "$GATE" clean --root "$REPO7"  # a new order would keep the high stakes floor
 init7 --stakes standard; ready7
 pr7 --title "T" --body-file "$BODY7" >/dev/null
 check_contains "auto_ship false in config opens a draft" "[--draft]" "$(gh7_log)"
