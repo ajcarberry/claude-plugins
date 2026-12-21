@@ -268,6 +268,14 @@ check "bump push_count without --step does not complete pack" "no" \
 claude_pre "$REPO2" "git push" >/dev/null 2>&1
 check "push blocked once persisted push budget exceeded" "2" "$?"
 
+# 12b. Validate flake re-runs are counted in state without moving the cursor
+bash "$GATE" advance --root "$REPO2" --bump flake_reruns >/dev/null
+bash "$GATE" advance --root "$REPO2" --bump flake_reruns >/dev/null
+check "bump flake_reruns counts environment-flake re-runs" "2" \
+  "$(jq -r '.flake_reruns // 0' "$REPO2/.factory/state.json")"
+check "bump flake_reruns keeps current_step" "pack" \
+  "$(jq -r '.current_step' "$REPO2/.factory/state.json")"
+
 # 13. Archive uniqueness (two archives same day/branch never clobber) & clean
 arch_path1=$(bash "$GATE" archive --root "$REPO2")
 check "archive #1 succeeds" "0" "$?"

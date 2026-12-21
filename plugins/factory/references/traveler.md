@@ -14,7 +14,7 @@
 ## Durability & Compaction
 
 - `state.json` and `log.md` are the source of truth across sessions and compactions.
-- Every rework cycle (`review_cycles`, `ci_cycles`, `push_count`) is incremented via `factory-gate.sh advance --bump <counter>`.
+- Every rework cycle (`review_cycles`, `ci_cycles`, `push_count`, `flake_reruns`) is incremented via `factory-gate.sh advance --bump <counter>`.
 - `stakes_floor` is strictly monotonic (never downgraded).
 - On `/ship`, `factory-gate.sh archive` writes a compact audit summary under `$(git rev-parse --git-common-dir)/factory-archive/` (and `/ship` posts a summary to the PR when available), then `factory-gate.sh clean` removes `.factory/`.
 

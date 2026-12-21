@@ -12,6 +12,7 @@ Translate the blueprint's `Done When` tolerances (or Tier 1–2 brief acceptance
    - Execute the new checks fresh.
    - Confirm they fail because the target behavior is missing/broken — not due to syntax errors, missing imports, or broken fixtures.
    - If a new check passes immediately, it is testing existing behavior — tighten or replace it.
+   - **Already-built code (adopted branch/PR, or a fix that landed before this step):** prove RED against the code *without* the fix. First confirm the production files carry no uncommitted edits (`git status --porcelain -- <files>` empty; commit them otherwise), then check out the base version of the changed production files (`git checkout <base> -- <files>`), run the checks, confirm they fail for the right reason, then restore (`git checkout HEAD -- <files>`) and confirm green. Where reverting whole files is impractical, revert or mutate only the fix lines. A guard test that is green by design (it pins behavior the fix preserves) is valid once shown failing with the fix reverted or mutated; record which revert/mutation proved RED.
 4. **Lock the acceptance contract:**
    - Record the exact failing check command(s) and output summary in `.factory/log.md`.
    - These checks form the specification contract for `/build`; `/build` must not silently weaken them to turn green.
