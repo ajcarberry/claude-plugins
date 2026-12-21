@@ -399,10 +399,10 @@ check "init creates empty log.md (#19)" "yes" "$([ -f "$REPO4/.factory/log.md" ]
 echo "kept" > "$REPO4/.factory/log.md"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 check "re-init keeps existing log.md" "kept" "$(cat "$REPO4/.factory/log.md")"
-for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null; done
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
 bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0 >/dev/null
 check "second cycle ended clean keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
-for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null; done
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
 check "a third review cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 bash "$GATE" advance --root "$REPO4" --bump ci_cycles >/dev/null
@@ -532,16 +532,16 @@ bash "$GATE" init --root "$REPO5" --task "Cycles" --stakes standard --tier 4 >/d
 rr() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --blockers 1 "$@"; }
 rr --target blueprint --verdict blocked >/dev/null
 rr --target blueprint --verdict clean >/dev/null
-rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict blocked >/dev/null 2>&1
 rr --target impl --verdict clean >/dev/null
 check "one cycle per target counts as 1, not 2" "1" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
-rr --target impl --verdict blocked >/dev/null
-rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict blocked >/dev/null 2>&1
+rr --target impl --verdict blocked >/dev/null 2>&1
 check "blocked passes followed by a later pass count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
 check "budgets_ok while the last pass is pending" "true" "$(bash "$GATE" next --root "$REPO5" | jq -r '.budgets_ok')"
 bash "$GATE" init --root "$REPO5" --task "Andon" --stakes standard --tier 2 >/dev/null
-rr --target impl --verdict blocked >/dev/null
-rr --target impl --verdict blocked >/dev/null
+rr --target impl --verdict blocked >/dev/null 2>&1
+rr --target impl --verdict blocked >/dev/null 2>&1
 out=$(rr --target impl --verdict blocked 2>&1); rc=$?
 check "third blocked pass is still recorded" "0" "$rc"
 check_contains "third blocked pass prints the Andon line" "Factory: impl review still blocked after 2 fix cycles" "$out"
