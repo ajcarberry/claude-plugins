@@ -999,8 +999,8 @@ close_merged_order() {
   require_order_pr "$pr_json" "$(jq -r '.branch' "$state_file")" "$root" "$again"
   number=$(printf '%s' "$pr_json" | jq -r '.number')
   merged_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid')
-  [ -n "$expected" ] || refuse "PR $number is merged, but nothing local shows which commit the order ended at (closing it could drop work)" \
-    "ask the user to confirm that PR $number holds all the work, then run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
+  [ -n "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the local branch $(jq -r '.branch' "$state_file") is gone (it may have held later commits)" \
+    "ask the user to confirm that PR $number at $merged_head holds all the work, then run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
   [ "$merged_head" = "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the order is at ${expected:0:12} (closing it would drop the difference)" \
     "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>' to open a pull request for the later commits"
   record_merge "$state_file" merged "$number" "$method" "$merged_head"
@@ -1042,8 +1042,8 @@ cmd_merge() {
   # Already merged (by a merge queue, or a run that was cut short): only the closeout is left.
   if [ "$state" = "MERGED" ]; then
     local expected
-    expected=$(git -C "$root" rev-parse --verify -q "refs/heads/$branch") || \
-      expected=$(jq -r '.merge.head // .last_pushed // ""' "$state_file")
+    # Only the branch shows where the work ended: a recorded commit may be older than what was lost with it.
+    expected=$(git -C "$root" rev-parse --verify -q "refs/heads/$branch") || expected=""
     close_merged_order "$root" "$state_file" "$pr_json" "" "$expected" "$again"
     return 0
   fi
@@ -1121,7 +1121,7 @@ cmd_merge() {
   [ -n "$method" ] || refuse "the repository allows no merge method (squash, merge and rebase are all off)" \
     "ask the user to allow a merge method in the repository settings, then run $again"
 
-  # Recorded first: gh may delete the branch, after which only this finds the pull request.
+  # Recorded first: gh may delete the branch and switch away, after which only this finds the pull request.
   record_merge "$state_file" started "$number" "$method" "$head"
   local readied=""
   if [ "$draft" = "true" ]; then

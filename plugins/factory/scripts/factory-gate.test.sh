@@ -1262,18 +1262,26 @@ out=$(merge9); rc=$?
 check "a PR that ends up closed is not called queued" "1" "$rc"
 check_contains "ended-up-closed names the fix" "Next: check PR 5 on GitHub" "$out"
 
-# 24f2. The merge landed but could not be confirmed, and gh deleted the local branch: a rerun closes the order
+# 24f2. The merge landed but could not be confirmed. A rerun closes the order while its branch shows
+# where the work ended; without the branch it never guesses, whatever the traveler recorded.
 order9; echo no_confirm > "$GH7/merge_mode"
 out=$(merge9); rc=$?
 check "an unconfirmed merge exits 1" "1" "$rc"
 check_contains "an unconfirmed merge names the fix" "which only closes the order if it did" "$out"
 check "an unconfirmed merge keeps the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
 check "the PR number is recorded before merging" "5" "$(jq -r '.pr_number' "$ST9")"
-git -C "$REPO9" checkout -q main && git -C "$REPO9" branch -q -D feat/merge
 rm -f "$GH7/view_error" "$GH7/log"
+cp -R "$REPO9/.factory" "$T/unconfirmed order"
 out=$(merge9); rc=$?
 check "the rerun closes the order without merging again" "0 no none" \
   "$rc $([ -e "$REPO9/.factory" ] && echo yes || echo no) $(gh7_log)"
+cp -R "$T/unconfirmed order" "$REPO9/.factory"
+jq --arg h "$head9" '.last_pushed = $h' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
+echo "later" >> "$REPO9/x.txt" && git -C "$REPO9" commit -qam "later work on the order"
+git -C "$REPO9" checkout -q main && git -C "$REPO9" branch -q -D feat/merge
+refuses9 "a merged PR when the order's branch is gone" "Next: ask the user to confirm that PR 5 at $head9 holds all the work, then run \"$GATE\" archive --root"
+check "the order survives: its branch is gone" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
+check_contains "the branch-gone refusal names the PR and the commit" "PR 5 merged at ${head9:0:12}, but the local branch feat/merge is gone" "$(merge9)"
 git -C "$REPO9" checkout -q -b feat/merge "$head9"
 
 # 24g. A merge queue: queued without branch deletion, order kept until GitHub has merged it
@@ -1317,7 +1325,7 @@ pr9 '.state="MERGED" | .headRefOid=null'
 refuses9 "a merged PR without a commit" "Next: check PR 5 on GitHub"
 keeps9 "a merged PR without a commit"
 pr9 '.state="MERGED"'
-refuses9 "a merged PR that nothing local can confirm" "Next: ask the user to confirm that PR 5 holds all the work"
+refuses9 "a merged PR that nothing local can confirm" "Next: ask the user to confirm that PR 5 at $head9 holds all the work"
 keeps9 "a merged PR that nothing local can confirm"
 git -C "$REPO9" checkout -q -b feat/merge && git -C "$REPO9" branch -q -D feat/other9
 
