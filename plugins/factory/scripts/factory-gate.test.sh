@@ -672,6 +672,286 @@ out=$(push6); rc=$?
 check "version 1 order pushes without a recorded review" "0" "$rc"
 check "version 1 push reaches the remote" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
 
+# 20. push --force-with-lease: publishes a deliberate rebase, never over commits this branch has not had
+force6() { bash "$GATE" push --root "$REPO6" --force-with-lease 2>&1; }
+# Rewrites the order's commits on top of a new base commit, as a rebase onto a moved main does.
+rebase6() {
+  git -C "$REPO6" checkout -q main
+  echo "$1" > "$REPO6/base-$1.txt" && git -C "$REPO6" add "base-$1.txt" && git -C "$REPO6" commit -q -m "base $1"
+  git -C "$REPO6" checkout -q feat/push && git -C "$REPO6" rebase -q main 2>/dev/null
+}
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+rebase6 one
+stamp6; review6 clean
+
+# 20a. Without the flag a rebased branch still refuses, and the refusal names the flag
+before6=$(remote6)
+out=$(push6); rc=$?
+check "plain push after a rebase refuses" "1" "$rc"
+check_contains "diverged refusal names the flag" "Next: if you rebased feat/push on purpose, run \"$GATE\" push --root" "$out"
+check_contains "diverged refusal spells the flag" "push --root \"$(git -C "$REPO6" rev-parse --show-toplevel)\" --force-with-lease" "$out"
+check "plain push after a rebase leaves the remote alone" "$before6" "$(remote6)"
+check "plain push after a rebase is not counted" "0" "$(jq -r '.push_count' "$ST6")"
+
+# 20b. There is no bare force
+bash "$GATE" push --root "$REPO6" --force >/dev/null 2>&1
+check "push --force is not a flag" "2" "$?"
+check "push --force leaves the remote alone" "$before6" "$(remote6)"
+
+# 20c. With the flag the rebased branch is published, counted and recorded
+out=$(force6); rc=$?
+check "push --force-with-lease after a rebase exits 0" "0" "$rc"
+check "force push reaches the remote at HEAD" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
+check "force push is counted" "1" "$(jq -r '.push_count' "$ST6")"
+check "force push records last_pushed" "$(git -C "$REPO6" rev-parse HEAD)" "$(jq -r '.last_pushed' "$ST6")"
+
+# 20d. The flag skips none of the normal checks
+rebase6 two
+out=$(force6); rc=$?
+check "force push with a stale stamp refuses" "1" "$rc"
+check_contains "stale-stamp force refusal names the fix" "Next: run validation (procedures/08-validate.md)" "$out"
+check_contains "stale-stamp force refusal keeps the flag" "--force-with-lease" "$out"
+stamp6
+out=$(force6); rc=$?
+check "force push without a review at HEAD refuses" "1" "$rc"
+check_contains "unreviewed force refusal names the fix" "Next: run \"$GATE\" brief --root" "$out"
+review6 clean
+jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+out=$(force6); rc=$?
+check "force push at the budget refuses" "1" "$rc"
+check_contains "budget force refusal names the fix" "Next: stop and escalate to the user" "$out"
+jq '.push_count = 1' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+
+# 20e. A commit someone else pushed is never overwritten, whether or not it was fetched
+CLONE6="$T/push clone"
+git clone -q -b feat/push "$ORIGIN6" "$CLONE6"
+git -C "$CLONE6" config user.email "other@example.com"
+git -C "$CLONE6" config user.name "Other"
+echo "theirs" > "$CLONE6/theirs.txt" && git -C "$CLONE6" add theirs.txt && git -C "$CLONE6" commit -q -m "theirs"
+git -C "$CLONE6" push -q origin feat/push
+theirs6=$(remote6)
+out=$(force6); rc=$?
+check "force push over an unfetched commit refuses" "1" "$rc"
+check_contains "unfetched refusal names the fix" "Next: git fetch origin, then bring any commit on origin/feat/push that you do not have into feat/push" "$out"
+check "unfetched commit survives" "$theirs6" "$(remote6)"
+git -C "$REPO6" fetch -q origin
+out=$(force6); rc=$?
+check "force push over a fetched commit refuses" "1" "$rc"
+check "fetched commit survives" "$theirs6" "$(remote6)"
+check "refused force pushes are not counted" "1" "$(jq -r '.push_count' "$ST6")"
+
+# 20f. The base branch is never force-pushed
+git -C "$REPO6" checkout -q main
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+stamp6; review6 clean
+mainremote6=$(git -C "$ORIGIN6" rev-parse refs/heads/main)
+out=$(force6); rc=$?
+check "force push of the base branch refuses" "1" "$rc"
+check_contains "base-branch refusal names the fix" "Next: move the commits to a feature branch" "$out"
+check "base branch on the remote is unchanged" "$mainremote6" "$(git -C "$ORIGIN6" rev-parse refs/heads/main)"
+git -C "$REPO6" checkout -q feat/push
+
+# 20g. Nor is the remote's default branch, even when nothing local says which one that is
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --base main >/dev/null
+git -C "$REPO6" reset -q --hard origin/feat/push
+rebase6 three
+stamp6; review6 clean
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/feat/push
+before6=$(remote6)
+out=$(force6); rc=$?
+check "force push of the remote's default branch refuses" "1" "$rc"
+check_contains "default-branch refusal names the fix" "Next: move the commits to a feature branch" "$out"
+check "remote's default branch is unchanged" "$before6" "$(remote6)"
+git -C "$REPO6" remote set-url origin "$T/no such origin.git"
+out=$(force6); rc=$?
+check "force push refuses when the default branch is unknown" "1" "$rc"
+check_contains "unknown-default refusal says so" "could not ask origin for its default branch" "$out"
+check_contains "unknown-default refusal names the fix" "Next: fix the cause shown above, then run \"$GATE\" push" "$out"
+git -C "$REPO6" remote set-url origin "$ORIGIN6"
+for head6 in detached missing; do
+  git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/no-such-branch
+  [ "$head6" = "missing" ] || git -C "$ORIGIN6" update-ref --no-deref HEAD "$before6"
+  out=$(force6); rc=$?
+  check "force push refuses when origin's HEAD is $head6" "1" "$rc"
+  check_contains "$head6 HEAD refusal names the fix" "Next: ask the user to set a default branch on origin, then run \"$GATE\" push" "$out"
+  check "$head6 HEAD refusal leaves the remote alone" "$before6" "$(remote6)"
+done
+git -C "$ORIGIN6" symbolic-ref HEAD refs/heads/main
+out=$(force6); rc=$?
+check "the same force push succeeds on a branch that is not the default" "0" "$rc"
+
+# 21. pr: opens or updates the pull request after its checks pass (gh is faked; git and the remote are real)
+REPO7="$T/pr repo"
+ORIGIN7="$T/pr origin.git"
+git init -q --bare "$ORIGIN7"
+git init -q -b main "$REPO7"
+git -C "$REPO7" config user.email "test@example.com"
+git -C "$REPO7" config user.name "Test"
+git -C "$REPO7" remote add origin "$ORIGIN7"
+echo "1" > "$REPO7/x.txt"
+git -C "$REPO7" add x.txt && git -C "$REPO7" commit -q -m "init"
+git -C "$REPO7" push -q origin main
+git -C "$REPO7" checkout -q -b feat/pr
+echo "2" >> "$REPO7/x.txt" && git -C "$REPO7" commit -qam "change"
+ST7="$REPO7/.factory/state.json"
+T7=$(cd "$T" && pwd -P)
+BODY7="$T7/pr body.md"
+printf '## Summary\n\n- x\n\n## Validation\n\nok\n\n## Inspection\n\nclean\n' > "$BODY7"
+
+# The fake answers from files in $GH7 and logs each create/edit as one line of [bracketed] arguments.
+GH7="$T/gh7"
+mkdir -p "$GH7/bin" "$GH7/home"
+printf '%s\n' '#!/bin/bash' \
+  'echo "${GH_REPO-unset}" > "$GH7/repo_env"' \
+  'case "$1 $2" in' \
+  '  "api user") [ -s "$GH7/user" ] || { echo "HTTP 401: Bad credentials" >&2; exit 1; }; cat "$GH7/user" ;;' \
+  '  "pr view") [ ! -s "$GH7/view_error" ] || { cat "$GH7/view_error" >&2; exit 1; }' \
+  '    [ -s "$GH7/pr" ] || { echo "no pull requests found for branch \"feat/pr\"" >&2; exit 1; }; cat "$GH7/pr" ;;' \
+  '  "pr create"|"pr edit") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log"' \
+  '    [ ! -s "$GH7/write_error" ] || { cat "$GH7/write_error" >&2; exit 1; }' \
+  '    echo "https://github.com/o/r/pull/41" ;;' \
+  '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;' \
+  'esac' > "$GH7/bin/gh"
+chmod +x "$GH7/bin/gh"
+export GH7
+gh7_reset() {
+  rm -f "$GH7"/pr "$GH7"/view_error "$GH7"/write_error "$GH7"/log
+  echo "me" > "$GH7/user"
+}
+open_pr7() { printf '{"number":%s,"url":"https://github.com/o/r/pull/%s","state":"%s","author":{"login":"%s"}}\n' "$1" "$1" "$2" "$3" > "$GH7/pr"; }
+gh7_log() { cat "$GH7/log" 2>/dev/null || echo none; }
+pr7() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" pr --root "$REPO7" "$@" 2>&1; }
+init7() { bash "$GATE" init --root "$REPO7" --task "PR" --base main --tier 2 "$@" >/dev/null; }
+stamp7() { bash "$GATE" stamp-begin --root "$REPO7" >/dev/null && bash "$GATE" stamp-clean --root "$REPO7" >/dev/null; }
+review7() { bash "$GATE" record-review --root "$REPO7" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+ready7() { stamp7; review7 clean; bash "$GATE" push --root "$REPO7" >/dev/null 2>&1; }
+# Runs pr, expecting a refusal whose Next: contains $2 and that writes nothing to GitHub.
+refuses7() {
+  local desc="$1" next="$2" got code
+  shift 2
+  got=$(pr7 "$@"); code=$?
+  check "pr refuses: $desc" "1" "$code"
+  check_contains "pr names the fix: $desc" "$next" "$(printf '%s' "$got" | grep -o 'Next: .*')"
+  check "pr writes nothing: $desc" "none" "$(gh7_log)"
+}
+gh7_reset
+
+# 21a. Outside a work order
+refuses7 "no work order" "Next: open the pull request with gh only if the user asked for it" --title "T" --body-file "$BODY7"
+
+# 21b. Modes that publish nothing, another branch, a stale stamp, no clean review at HEAD
+for m in local-only plan-only; do
+  init7 --stakes standard --mode "$m"
+  ready7
+  refuses7 "$m mode" "Next: ask the user before publishing" --title "T" --body-file "$BODY7"
+done
+init7 --stakes standard --mode no-auto-ship
+git -C "$REPO7" checkout -q -b feat/other7
+refuses7 "another branch" "Next: git switch feat/pr" --title "T" --body-file "$BODY7"
+git -C "$REPO7" checkout -q feat/pr
+ready7
+bash "$GATE" stamp-fail --root "$REPO7"
+refuses7 "stale stamp" "Next: run validation (procedures/08-validate.md)" --title "T" --body-file "$BODY7"
+stamp7
+review7 blocked
+refuses7 "blocked after the push" "Next: fix the blockers, validate, then run \"$GATE\" brief --root" --title "T" --body-file "$BODY7"
+
+# 21c. HEAD was not pushed by push
+echo "3" >> "$REPO7/x.txt" && git -C "$REPO7" commit -qam "more"
+stamp7; review7 clean
+refuses7 "HEAD not pushed" "Next: run \"$GATE\" push --root" --title "T" --body-file "$BODY7"
+ready7
+
+# 21d. Body file and title
+refuses7 "no body file" "Next: write the body to a file" --title "T"
+refuses7 "missing body file" "Next: write the body to a file" --title "T" --body-file "$T/no such body.md"
+for s in Summary Validation Inspection; do
+  grep -vx "## $s" "$BODY7" > "$T7/partial.md"
+  refuses7 "body without ## $s" "Next: add ## $s to $T7/partial.md" --title "T" --body-file "$T7/partial.md"
+done
+printf 'See ## Summary, ## Validation and ## Inspection\n### Summary\n' > "$T7/partial.md"
+refuses7 "sections named but not headings" "Next: add ## Summary, ## Validation, ## Inspection to" --title "T" --body-file "$T7/partial.md"
+refuses7 "no title for a new PR" "--title '<title>'" --body-file "$BODY7"
+
+# 21e. Someone else's PR, and lookups that fail, are never treated as "no PR" or "mine"
+open_pr7 7 OPEN someone-else
+refuses7 "foreign PR" "Next: ask the user before touching it" --title "T" --body-file "$BODY7"
+open_pr7 7 OPEN me; : > "$GH7/user"
+refuses7 "unknown gh user" "Next: run gh auth status" --title "T" --body-file "$BODY7"
+gh7_reset; echo "error connecting to api.github.com" > "$GH7/view_error"
+refuses7 "PR lookup failed" "Next: fix the cause shown above" --title "T" --body-file "$BODY7"
+gh7_reset
+
+# 21f. no-auto-ship opens a draft against the order's base and records the number
+out=$(pr7 --title "Add \"x\" & \$y" --body-file "$BODY7"); rc=$?
+check "pr opens a pull request" "0" "$rc"
+check "no-auto-ship opens a draft" "[pr][create][--base][main][--title][Add \"x\" & \$y][--body-file][$BODY7][--draft]" "$(gh7_log)"
+check "pr records the number" "41" "$(jq -r '.pr_number' "$ST7")"
+check_contains "pr prints the draft PR" "pr: opened draft PR 41 (https://github.com/o/r/pull/41)" "$out"
+
+# 21g. An open PR is updated, keeping its title unless a new one is given
+gh7_reset; open_pr7 7 OPEN me
+out=$(pr7 --body-file "$BODY7"); rc=$?
+check "pr updates an open PR" "0" "$rc"
+check "update passes the body only" "[pr][edit][7][--body-file][$BODY7]" "$(gh7_log)"
+check "update records the number" "7" "$(jq -r '.pr_number' "$ST7")"
+check_contains "pr prints the updated PR" "pr: updated PR 7 (https://github.com/o/r/pull/7)" "$out"
+rm -f "$GH7/log"
+pr7 --title "New" --body-file "$BODY7" >/dev/null
+check "update applies a given title" "[pr][edit][7][--body-file][$BODY7][--title][New]" "$(gh7_log)"
+
+# 21h. A relative body path is read from the caller's directory, not the repository
+rm -f "$GH7/log"
+(cd "$T" && pr7 --body-file "pr body.md" >/dev/null)
+check "relative body path resolves from the caller" "[pr][edit][7][--body-file][$BODY7]" "$(gh7_log)"
+
+# 21i. A failed gh write is reported and records nothing
+gh7_reset; echo "HTTP 502" > "$GH7/write_error"
+jq 'del(.pr_number)' "$ST7" > "$ST7.tmp" && mv "$ST7.tmp" "$ST7"
+out=$(pr7 --title "T" --body-file "$BODY7"); rc=$?
+check "failed gh pr create exits 1" "1" "$rc"
+check_contains "failed create shows gh's message" "HTTP 502" "$out"
+check_contains "failed create names the fix" "Next: fix the cause shown above, then run" "$out"
+open_pr7 7 OPEN me
+out=$(pr7 --body-file "$BODY7"); rc=$?
+check "failed gh pr edit exits 1" "1" "$rc"
+check_contains "failed edit names the fix" "Next: fix the cause shown above, then run" "$out"
+check "failed writes record no PR" "null" "$(jq -r '.pr_number' "$ST7")"
+
+# 21j. A closed PR is not reused; the draft flag follows whether auto-ship is allowed
+gh7_reset; open_pr7 7 CLOSED me
+init7 --stakes standard; ready7
+pr7 --title "T" --body-file "$BODY7" >/dev/null
+check "auto-ship order opens a ready PR, not the closed one" "[pr][create][--base][main][--title][T][--body-file][$BODY7]" "$(gh7_log)"
+gh7_reset
+init7 --stakes high; ready7
+pr7 --title "T" --body-file "$BODY7" >/dev/null
+check_contains "high stakes opens a draft" "[--draft]" "$(gh7_log)"
+gh7_reset
+mkdir -p "$GH7/home/.agents" && echo '{"auto_ship":false}' > "$GH7/home/.agents/factory.json"
+bash "$GATE" clean --root "$REPO7"  # a new order would keep the high stakes floor
+init7 --stakes standard; ready7
+pr7 --title "T" --body-file "$BODY7" >/dev/null
+check_contains "auto_ship false in config opens a draft" "[--draft]" "$(gh7_log)"
+rm -f "$GH7/home/.agents/factory.json"
+
+# 21k. The command a refusal prints runs as printed, whatever the title holds
+gh7_reset
+bash "$GATE" stamp-fail --root "$REPO7"
+out=$(cd "$T" && pr7 --title "It's \"x\" & \$y" --body-file "pr body.md")
+next7=$(printf '%s' "$out" | sed 's/.*, then run //; s/\.$//')
+stamp7
+case "$next7" in
+  "\"$GATE\" pr "*) (cd "$T" && HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash -c "$next7" >/dev/null 2>&1) ;;
+esac
+check "printed pr command repeats the call" "[pr][create][--base][main][--title][It's \"x\" & \$y][--body-file][$BODY7]" "$(gh7_log)"
+
+# 21l. GH_REPO in the environment does not redirect pr away from --root's repository
+gh7_reset
+GH_REPO=other/repo pr7 --title "T" --body-file "$BODY7" >/dev/null
+check "pr ignores GH_REPO" "unset" "$(cat "$GH7/repo_env" 2>/dev/null)"
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]
