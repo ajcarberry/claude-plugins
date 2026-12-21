@@ -408,6 +408,11 @@ check_contains "init refusal names the fix" "Next: finish it, or run \"$GATE\" a
 check_contains "init refusal names clean" "&& \"$GATE\" clean --root" "$out"
 check "a refused init leaves the state alone" "$state4" "$(cat "$REPO4/.factory/state.json")"
 check "a refused init leaves the log alone" "kept" "$(cat "$REPO4/.factory/log.md")"
+echo '{broken' > "$REPO4/.factory/state.json"
+out=$(bash "$GATE" init --root "$REPO4" --task "Other" --stakes standard --tier 2 2>&1); rc=$?
+check "init over an unreadable order refuses" "1" "$rc"
+check_contains "unreadable-order refusal names the fix" "Next: ask the user to repair or remove" "$out"
+printf '%s\n' "$state4" > "$REPO4/.factory/state.json"
 bash "$GATE" set-stakes --root "$REPO4" --stakes high >/dev/null
 bash "$GATE" archive --root "$REPO4" >/dev/null && bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
@@ -552,6 +557,13 @@ done
 check "refused heads credit no commit" "$before5" "$(jq '.reviews | length' "$REPO5/.factory/state.json")"
 bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 --head "${PIN4:0:12}" >/dev/null 2>&1
 check "a short SHA of the pinned commit is accepted" "$PIN4" "$(jq -r '.reviews[-1].head' "$REPO5/.factory/state.json")"
+bash "$GATE" record-review --root "$REPO5" --target impl --provider codex --verdict clean --blockers 0 --head "$(printf '%s' "$PIN4" | tr 'a-f' 'A-F')" >/dev/null 2>&1
+check "an uppercase SHA is accepted" "0" "$?"
+bash "$GATE" brief --root "$REPO5" --target blueprint >/dev/null
+bash "$GATE" record-review --root "$REPO5" --target blueprint --provider codex --verdict clean --blockers 0 --head "$PIN3" >/dev/null 2>&1
+check "a blueprint verdict on another commit refuses too" "1" "$?"
+bash "$GATE" record-review --root "$REPO5" --target blueprint --provider codex --verdict clean --blockers 0 --head "$PIN4" >/dev/null 2>&1
+check "a blueprint verdict is recorded at its own commit" "blueprint $PIN4" "$(jq -r '.reviews[-1] | "\(.target) \(.head)"' "$REPO5/.factory/state.json")"
 check_contains "brief asks the reviewer to name the commit" "with the full SHA you reviewed" "$(cat "$BRIEF")"
 
 # 18h. record-review without a brief refuses and names both fixes
@@ -857,9 +869,11 @@ printf '%s\n' '#!/bin/bash' \
   '    [ ! -s "$GH7/write_error" ] || { cat "$GH7/write_error" >&2; exit 1; }' \
   '    echo "https://github.com/o/r/pull/41" ;;' \
   '  "pr checks") [ ! -s "$GH7/checks_error" ] || { cat "$GH7/checks_error" >&2; exit 1; }' \
+  '    [ ! -e "$GH7/checks_silent" ] || exit 0' \
   '    [ -s "$GH7/checks" ] || { echo "no checks reported on the feat/merge branch" >&2; exit 1; }; cat "$GH7/checks" ;;' \
   '  "repo view") cat "$GH7/repo" ;;' \
-  '  "pr ready") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log" ;;' \
+  '  "pr ready") [ ! -s "$GH7/ready_error" ] || { cat "$GH7/ready_error" >&2; exit 1; }' \
+  '    printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log" ;;' \
   '  "pr merge") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log"' \
   '    mode=$(cat "$GH7/merge_mode" 2>/dev/null)' \
   '    case "$mode $*" in' \
@@ -867,6 +881,9 @@ printf '%s\n' '#!/bin/bash' \
   '      requeue*) echo "! Pull request o/r#5 is already queued to merge" >&2; exit 1 ;;' \
   '      queue*--delete-branch*) echo "X Cannot use -d or --delete-branch when merge queue enabled" >&2; exit 1 ;;' \
   '      queue*) exit 0 ;;' \
+  '      now_queued*) echo "! Pull request o/r#5 is already queued to merge" >&2; exit 0 ;;' \
+  '      closed*) sed "s/OPEN/CLOSED/" "$GH7/pr" > "$GH7/pr.new" && mv "$GH7/pr.new" "$GH7/pr"; exit 0 ;;' \
+  '      no_confirm*) echo "HTTP 502" > "$GH7/view_error" ;;' \
   '    esac' \
   '    sed "s/OPEN/MERGED/" "$GH7/pr" > "$GH7/pr.new" && mv "$GH7/pr.new" "$GH7/pr"' \
   '    [ "$mode" != late_error ] || { echo "failed to delete local branch" >&2; exit 1; } ;;' \
@@ -875,7 +892,7 @@ printf '%s\n' '#!/bin/bash' \
 chmod +x "$GH7/bin/gh"
 export GH7
 gh7_reset() {
-  rm -f "$GH7"/pr "$GH7"/view_error "$GH7"/write_error "$GH7"/log "$GH7"/checks_error "$GH7"/merge_mode
+  rm -f "$GH7"/pr "$GH7"/view_error "$GH7"/write_error "$GH7"/log "$GH7"/checks_error "$GH7"/checks_silent "$GH7"/ready_error "$GH7"/merge_mode
   echo "me" > "$GH7/user"
 }
 open_pr7() { printf '{"number":%s,"url":"https://github.com/o/r/pull/%s","state":"%s","author":{"login":"%s"}}\n' "$1" "$1" "$2" "$3" > "$GH7/pr"; }
@@ -1093,7 +1110,7 @@ merge9() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" merge --root "$RE
 # The PR as GitHub reports it: number 5, mine, open, a draft, at the current HEAD. $1 is a jq edit.
 pr9() {
   jq -n --arg h "$(git -C "$REPO9" rev-parse HEAD)" \
-    '{number:5,url:"https://github.com/o/r/pull/5",state:"OPEN",isDraft:true,author:{login:"me"},headRefOid:$h,baseRefName:"main",mergeable:"MERGEABLE"}' \
+    '{number:5,url:"https://github.com/o/r/pull/5",state:"OPEN",isDraft:true,author:{login:"me"},headRefOid:$h,headRefName:"feat/merge",baseRefName:"main",mergeable:"MERGEABLE"}' \
     | jq -c "${1:-.}" > "$GH7/pr"
 }
 repo9() { jq -nc "{owner:{login:\"me\"},squashMergeAllowed:true,mergeCommitAllowed:true,rebaseMergeAllowed:true} | ${1:-.}" > "$GH7/repo"; }
@@ -1149,6 +1166,21 @@ refuses9 "conflicts" "Next: run git fetch origin and merge origin/main into feat
 order9; pr9 '.baseRefName="release"'
 refuses9 "retargeted to another base" "Next: ask the user which base is right; gh pr edit 5 --base main"
 
+order9; pr9 '.headRefName="feat/elsewhere"'
+refuses9 "the PR of another branch" "Next: run \"$GATE\" pr --root"
+order9; pr9 '.mergeable=null'
+refuses9 "no mergeable state" "Next: check PR 5 on GitHub"
+order9; pr9 '.isDraft=null'
+refuses9 "no draft state" "Next: check PR 5 on GitHub"
+order9; echo '{broken' > "$ST9"
+refuses9 "an unreadable order" "Next: ask the user to repair or remove"
+order9; jq 'del(.base)' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
+refuses9 "an order without a base" "Next: ask the user to repair or remove"
+order9; jq '.version = 2.5 | .reviews = []' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
+refuses9 "no review under an unexpected version" "Next: run \"$GATE\" brief --root"
+order9; jq '.mode = ""' "$ST9" > "$ST9.tmp" && mv "$ST9.tmp" "$ST9"
+refuses9 "an unknown mode" "Next: ask the user before publishing"
+
 # 24c. Checks count as green only when at least one ran and all passed
 order9; echo '[{"name":"test","bucket":"fail"},{"name":"lint","bucket":"pass"}]' > "$GH7/checks"
 refuses9 "a failed check" "Next: fix test (procedures/10-pack.md, Step 4)"
@@ -1160,10 +1192,25 @@ order9; echo '[{"name":"docs","bucket":"skipping"}]' > "$GH7/checks"
 refuses9 "only skipped checks" "Next: wait for the checks to start"
 order9; rm "$GH7/checks"; echo "HTTP 502" > "$GH7/checks_error"
 refuses9 "checks lookup failed" "Next: fix the cause shown above"
+order9; touch "$GH7/checks_silent"
+refuses9 "checks that print nothing" "Next: run gh pr checks 5"
+order9; echo '{"message":"Bad gateway"}' > "$GH7/checks"
+refuses9 "checks that are not a list" "Next: run gh pr checks 5"
+order9; echo '[{"name":"lint","bucket":"pass"},{"name":"","bucket":"fail"}]' > "$GH7/checks"
+refuses9 "a failed check without a name" "Next: fix (unnamed)"
+order9; echo '[{"name":"lint","bucket":"pass"},{"bucket":"cancel"}]' > "$GH7/checks"
+refuses9 "a cancelled check without a name" "Next: fix (unnamed)"
+order9; echo '[{"name":"lint","bucket":"pass"},{"name":null,"bucket":"pending"}]' > "$GH7/checks"
+refuses9 "a pending check without a name" "Next: wait for (unnamed) to finish"
+order9; echo '[{"name":"lint","bucket":"pass"},{"name":"odd"}]' > "$GH7/checks"
+refuses9 "a check without a result" "Next: wait for odd to finish"
 order9; rm "$GH7/checks"; repo9 '.owner.login="some-org"'
 refuses9 "no checks on a repository that is not yours" "Next: wait for the checks to start"
 order9; repo9 '.squashMergeAllowed=false | .mergeCommitAllowed=false | .rebaseMergeAllowed=false'
 refuses9 "no merge method" "Next: ask the user to allow a merge method"
+
+order9; echo "HTTP 403" > "$GH7/ready_error"
+refuses9 "gh pr ready failed" "Next: fix the cause shown above"
 
 # 24d. Every check met: readies the draft, merges pinned to HEAD, archives and closes the order
 order9
@@ -1172,7 +1219,7 @@ out=$(merge9); rc=$?
 check "merge exits 0" "0" "$rc"
 check "merge readies the draft, then squash-merges the pinned HEAD" \
   "[pr][ready][5] [pr][merge][5][--squash][--match-head-commit][$head9][--delete-branch] " "$(gh7_log | tr '\n' ' ')"
-check_contains "merge prints the merged PR" "merge: merged PR 5 by squash (https://github.com/o/r/pull/5)" "$out"
+check_contains "merge prints the merged PR" "merge: merged PR 5 (https://github.com/o/r/pull/5)" "$out"
 check "merge closes the order" "no" "$([ -e "$REPO9/.factory" ] && echo yes || echo no)"
 check "the archive records the merge" "1" "$(grep -l '"result": "merged"' "$ARCHIVE9"/*.md | wc -l | tr -d ' ')"
 order9; pr9 '.isDraft=false'; repo9 '.squashMergeAllowed=false'
@@ -1186,12 +1233,22 @@ order9; rm "$GH7/checks"
 merge9 >/dev/null; rc=$?
 check "your own repository without workflow files merges without checks" "0" "$rc"
 
+mkdir -p "$REPO9/.github/workflows" && echo "on: push" > "$REPO9/.github/workflows/ci.yml"
+git -C "$REPO9" add .github && git -C "$REPO9" commit -q -m "ci"
+order9; rm "$GH7/checks"
+refuses9 "no checks yet on your own repository with workflow files" "Next: wait for the checks to start"
+git -C "$REPO9" reset -q --hard "$head9"
+order9
+(export GH_REPO=other/repo; merge9 >/dev/null)
+check "merge ignores GH_REPO" "unset" "$(cat "$GH7/repo_env")"
+
 # 24e. A rejected merge shows GitHub's message and keeps the order
 order9; echo reject > "$GH7/merge_mode"
 out=$(merge9); rc=$?
 check "rejected merge exits 1" "1" "$rc"
 check_contains "rejected merge shows GitHub's message" "Required status check is expected" "$out"
 check_contains "rejected merge names the fix" "Next: fix that, then run \"$GATE\" merge --root" "$out"
+check_contains "rejected merge says the draft is now ready" "PR 5 was a draft and is now ready for review (gh pr ready 5 --undo puts it back)" "$out"
 check "rejected merge keeps the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
 
 # 24f. gh can fail after the merge landed (branch cleanup): GitHub's state decides
@@ -1199,6 +1256,25 @@ order9; echo late_error > "$GH7/merge_mode"
 out=$(merge9); rc=$?
 check "a merge that landed counts even when gh then fails" "0" "$rc"
 check "a landed merge closes the order" "no" "$([ -e "$REPO9/.factory" ] && echo yes || echo no)"
+
+order9; echo closed > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "a PR that ends up closed is not called queued" "1" "$rc"
+check_contains "ended-up-closed names the fix" "Next: check PR 5 on GitHub" "$out"
+
+# 24f2. The merge landed but could not be confirmed, and gh deleted the local branch: a rerun closes the order
+order9; echo no_confirm > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "an unconfirmed merge exits 1" "1" "$rc"
+check_contains "an unconfirmed merge names the fix" "which only closes the order if it did" "$out"
+check "an unconfirmed merge keeps the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
+check "the PR number is recorded before merging" "5" "$(jq -r '.pr_number' "$ST9")"
+git -C "$REPO9" checkout -q main && git -C "$REPO9" branch -q -D feat/merge
+rm -f "$GH7/view_error" "$GH7/log"
+out=$(merge9); rc=$?
+check "the rerun closes the order without merging again" "0 no none" \
+  "$rc $([ -e "$REPO9/.factory" ] && echo yes || echo no) $(gh7_log)"
+git -C "$REPO9" checkout -q -b feat/merge "$head9"
 
 # 24g. A merge queue: queued without branch deletion, order kept until GitHub has merged it
 order9; echo queue > "$GH7/merge_mode"
@@ -1212,6 +1288,10 @@ echo requeue > "$GH7/merge_mode"
 out=$(merge9); rc=$?
 check "merge while still queued is not a rejection" "0" "$rc"
 check_contains "merge while still queued says so" "merge: PR 5 is queued, not merged yet" "$out"
+echo now_queued > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "current gh reports an already queued PR with exit 0" "0" "$rc"
+check_contains "that is queued too" "merge: PR 5 is queued, not merged yet" "$out"
 pr9 '.state="MERGED"'; rm -f "$GH7/log"
 out=$(merge9); rc=$?
 check "merge after the queue finished closes the order" "0 no none" \
@@ -1222,29 +1302,94 @@ order9; pr9 '.state="MERGED" | .headRefOid="0123456789abcdef0123456789abcdef0123
 refuses9 "later commits than the merged PR" "Next: run \"$GATE\" pr --root"
 check "later commits keep the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
 
-# 24i. The hook asks before the gate's own merge when a person has to approve it
-ask9() { HOME="$GH7/home" claude_pre "$T" "$1" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' | grep . || echo allow; }
-run9="\"$GATE\" merge --root \"$REPO9\""
+# 24h2. Only the order's own merged PR closes it
+keeps9() { check "the order survives: $1" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"; }
 order9
-check "auto-ship order merges without asking" "allow" "$(ask9 "$run9")"
-check "a merge without a literal --root asks" "ask" "$(ask9 "\"$GATE\" merge")"
-check "a merge does not borrow another command's --root" "ask" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && \"$GATE\" merge")"
-check "a merge with a variable --root asks" "ask" "$(ask9 "\"$GATE\" merge --root \"\$PWD\"")"
+git -C "$REPO9" checkout -q -b feat/other9
+pr9 '.number=99 | .state="MERGED" | .headRefName="feat/other9" | .author.login="someone-else"'
+refuses9 "a merged PR of another branch" "Next: run \"$GATE\" pr --root"
+keeps9 "a merged PR of another branch"
+pr9 '.state="MERGED" | .author.login="someone-else"'
+refuses9 "someone else's merged PR" "Next: ask the user before touching it"
+keeps9 "someone else's merged PR"
+git -C "$REPO9" branch -q -D feat/merge
+pr9 '.state="MERGED" | .headRefOid=null'
+refuses9 "a merged PR without a commit" "Next: check PR 5 on GitHub"
+keeps9 "a merged PR without a commit"
+pr9 '.state="MERGED"'
+refuses9 "a merged PR that nothing local can confirm" "Next: ask the user to confirm that PR 5 holds all the work"
+keeps9 "a merged PR that nothing local can confirm"
+git -C "$REPO9" checkout -q -b feat/merge && git -C "$REPO9" branch -q -D feat/other9
+
+# 24i. The hook asks before the gate's own merge when a person has to approve it
+# A guard rail for ordinary invocations: when it cannot tell, it asks. Runs each command through all three shims.
+AUTO9="$T/auto repo"; HIGH9="$T/high repo"
+for r in "$AUTO9" "$HIGH9"; do
+  git init -q -b main "$r"
+  git -C "$r" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
+done
+bash "$GATE" init --root "$AUTO9" --task "Auto" --stakes standard --tier 2 >/dev/null
+bash "$GATE" init --root "$HIGH9" --task "High" --stakes high --tier 4 >/dev/null
+hooks9() {
+  local HOME="$GH7/home" claude
+  claude_pre "$T" "$1" 2>/dev/null > "$T/claude.out" &
+  agy_pre "$T" "$1" 2>/dev/null > "$T/agy.out" &
+  { codex_pre "$T" "$1" >/dev/null 2>&1; echo $? > "$T/codex.out"; } &
+  wait
+  claude=$(jq -r '.hookSpecificOutput.permissionDecision // empty' "$T/claude.out")
+  echo "${claude:-allow} $(jq -r '.decision' "$T/agy.out") $(cat "$T/codex.out")"
+}
+asks9() { check "asks: $1" "ask force_ask 2" "$(hooks9 "$2")"; }
+passes9() { check "does not ask: $1" "allow allow 0" "$(hooks9 "$2")"; }
+rm -f "$GH7/home/.agents/factory.json"
+
+passes9 "an order that may auto-ship" "\"$GATE\" merge --root \"$AUTO9\""
+passes9 "the same through bash, with a redirect after" "bash '$GATE' merge --root '$AUTO9' 2>&1 | tail -5"
+asks9 "high stakes" "\"$GATE\" merge --root \"$HIGH9\""
+asks9 "a quoted subcommand" "\"$GATE\" \"merge\" --root \"$HIGH9\""
+asks9 "a single-quoted subcommand" "\"$GATE\" 'merge' --root \"$HIGH9\""
+asks9 "a redirection before the subcommand" "\"$GATE\" </dev/null merge --root \"$HIGH9\""
+asks9 "a spaced redirection before the subcommand" "\"$GATE\" 2> /dev/null merge --root \"$HIGH9\""
+asks9 "a split-quoted script path" "GATE=x; \"\${GATE%sh}\"sh merge --root \"$HIGH9\""
+asks9 "a variable set in the same command" "G=\"$GATE\"; bash \"\$G\" merge --root \"$HIGH9\""
+asks9 "a variable set earlier" "\"\$GATE\" merge --root \"$HIGH9\""
+asks9 "a variable without --root" "\"\$GATE\" merge"
+asks9 "a command substitution as the script" "\"\$(cat gate-path)\" merge --root \"$HIGH9\""
+asks9 "a line continuation" "$(printf '"%s" \\\n  merge \\\n  --root "%s"' "$GATE" "$HIGH9")"
+asks9 "a chain" "cd \"$T\" && \"$GATE\" merge --root \"$HIGH9\""
+asks9 "a merge without --root" "\"$GATE\" merge"
+asks9 "a merge next to another command's --root" "\"$GATE\" status --root \"$AUTO9\" && \"$GATE\" merge"
+asks9 "a --root that is a variable" "\"$GATE\" merge --root \"\$PWD\""
+asks9 "a --root that is a substitution" "\"$GATE\" merge --root \"\$(pwd)\""
+asks9 "a relative --root" "\"$GATE\" merge --root ."
+asks9 "a --root with no order" "\"$GATE\" merge --root \"$T\""
+asks9 "a --root of adjacent quoted segments" "\"$GATE\" merge --root \"$AUTO9\"/../\"high repo\""
+asks9 "a --root of mixed segments" "\"$GATE\" merge --root $T/\"auto repo/../high repo\""
+asks9 "a second --root" "\"$GATE\" merge --root \"$AUTO9\" --root \"$HIGH9\""
+asks9 "a quoted second --root" "\"$GATE\" merge --root \"$AUTO9\" --\"root\" \"$HIGH9\""
+asks9 "GIT_DIR and GIT_WORK_TREE set" "GIT_DIR=\"$HIGH9/.git\" GIT_WORK_TREE=\"$HIGH9\" \"$GATE\" merge --root \"$AUTO9\""
+asks9 "a command that only mentions it" "echo run factory-gate.sh merge later"
+passes9 "other gate commands" "\"$GATE\" status --root \"$HIGH9\" && git merge-base main HEAD"
+passes9 "a gate command whose text says merge" "\"$GATE\" advance --root \"$HIGH9\" --step \"gate merge command\""
+passes9 "a plain git merge" "git -C \"\$R\" merge main && git merge \"\$BRANCH\""
+
 echo '{"auto_ship":false}' > "$GH7/home/.agents/factory.json"
-check "auto_ship off asks" "ask" "$(ask9 "$run9")"
+asks9 "auto_ship off" "\"$GATE\" merge --root \"$AUTO9\""
+echo '{"auto_ship_max_stakes":"low"}' > "$GH7/home/.agents/factory.json"
+asks9 "stakes above the auto_ship cap" "\"$GATE\" merge --root \"$AUTO9\""
+echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
+asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
 rm "$GH7/home/.agents/factory.json"
-order9 --mode no-auto-ship
-check "no-auto-ship asks" "ask" "$(ask9 "$run9")"
-order9 --stakes high
-check "high stakes asks" "ask" "$(ask9 "$run9")"
-check "high stakes asks through bash" "ask" "$(ask9 "bash $run9")"
-check "high stakes asks through a variable" "ask" "$(ask9 "G=\"$GATE\"; bash \"\$G\" merge --root \"$REPO9\"")"
-check "high stakes asks in a chain" "ask" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && $run9")"
-check "other gate commands do not ask" "allow" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && git merge-base main HEAD")"
-check "Antigravity force-asks" "force_ask" "$(agy_pre "$T" "$run9" | jq -r .decision)"
-out=$(codex_pre "$T" "$run9" 2>&1); rc=$?
-check "Codex denies, so the user runs it" "2" "$rc"
+jq '.mode = "no-auto-ship"' "$AUTO9/.factory/state.json" > "$T/auto.json" && mv "$T/auto.json" "$AUTO9/.factory/state.json"
+asks9 "no-auto-ship mode" "\"$GATE\" merge --root \"$AUTO9\""
+echo '{broken' > "$AUTO9/.factory/state.json"
+asks9 "an unreadable order" "\"$GATE\" merge --root \"$AUTO9\""
+out=$(codex_pre "$T" "\"$GATE\" merge --root \"$HIGH9\"" 2>&1)
 check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
+
+# 24j. GIT_DIR and GIT_WORK_TREE cannot point a gate command at another repository than --root
+got=$(GIT_DIR="$HIGH9/.git" GIT_WORK_TREE="$HIGH9" FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO9" --json | jq -r .root)
+check "GIT_DIR does not override --root" "$(git -C "$REPO9" rev-parse --show-toplevel)" "$got"
 
 echo "---"
 echo "Passed: $pass  Failed: $fail"

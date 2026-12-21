@@ -2,6 +2,8 @@
 # factory-gate.sh — Deterministic traveler state machine, content-addressed
 # tree-hash validation stamp, and Poka-Yoke push/PR/merge gate for the factory plugin.
 set -euo pipefail
+# --root names the repository. These would silently override it in every git call.
+unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 
 usage() {
   echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|pr|merge|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
@@ -167,6 +169,13 @@ can_auto_ship() {
   [ "$s_rank" -gt 0 ] && [ "$m_rank" -gt 0 ] && [ "$s_rank" -le "$m_rank" ]
 }
 
+# An order that cannot be read, or names no branch or base, must not pass as one that says nothing.
+require_readable_state() {
+  [ "$(jq -r '[.branch, .base] | all(type == "string" and . != "")' "$1" 2>/dev/null)" = "true" ] || \
+    refuse "$1 is unreadable or names no branch and base (it holds the work order)" \
+      "ask the user to repair or remove that file"
+}
+
 cmd_init() {
   require_jq
   local root_arg="$PWD" task="" stakes="standard" tier="2" base="" mode="full"
@@ -189,6 +198,7 @@ cmd_init() {
   root=$(resolve_root "$root_arg")
   migrate_legacy "$root"
   if [ -f "$root/.factory/state.json" ]; then
+    require_readable_state "$root/.factory/state.json"
     refuse "$root already has a work order, at step $(jq -r '"\(.current_step) on \(.branch)"' "$root/.factory/state.json") (init would replace it)" \
       "finish it, or run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\" to close it, then run init again"
   fi
@@ -382,6 +392,7 @@ lookup_branch_pr() {
   local root="$1" out
   if [ -z "$(git -C "$root" remote 2>/dev/null)" ]; then echo null; return 0; fi
   if out=$(gh_read "$root" pr view ${2:+"$2"} --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable); then
+    [ "$(printf '%s' "$out" | jq -r 'type' 2>/dev/null)" = "object" ] || { echo "gh pr view printed no pull request"; return 1; }
     printf '%s\n' "$out"
     return 0
   fi
@@ -664,7 +675,7 @@ cmd_record_review() {
       --provider) provider="$2"; shift 2 ;;
       --verdict) verdict="$2"; shift 2 ;;
       --blockers) blockers="$2"; shift 2 ;;
-      --head) given="$2"; shift 2 ;;
+      --head) given=$(printf '%s' "$2" | tr 'A-F' 'a-f'); shift 2 ;;
       --inline) inline="true"; shift ;;
       *) shift ;;
     esac
@@ -759,11 +770,12 @@ require_publishable() {
   local mode branch cur_branch version
   mode=$(jq -r '.mode // "full"' "$state_file")
   branch=$(jq -r '.branch' "$state_file")
-  version=$(jq -r '.version // 1 | tonumber? // 1' "$state_file")
+  version=$(jq -r 'if .version == null or .version == 1 then 1 else 2 end' "$state_file")
   cur_branch=$(current_branch_of "$root")
 
   case "$mode" in
-    local-only|plan-only)
+    full|no-auto-ship) ;;
+    *)
       refuse "mode is $mode (the user asked for nothing to be published)" \
         "ask the user before publishing; if they agree, start a new order with --mode no-auto-ship" ;;
   esac
@@ -954,19 +966,48 @@ cmd_pr() {
   echo "$done_line"
 }
 
-# Records how the merge went ($2 = merged or queued) in the traveler.
+# Records the pull request and how its merge went ($2 = started, rejected, queued or merged).
 record_merge() {
   local state_file="$1" tmp="$1.tmp.$$"
   jq --arg result "$2" --argjson number "$3" --arg method "$4" --arg head "$5" --arg now "$(iso_now)" \
-    '.merge = {result: $result, pr: $number, method: (if $method != "" then $method else .merge.method end), head: $head, at: $now} | .updated_at = $now' \
+    '.pr_number = $number | .merge = {result: $result, pr: $number, method: (if $method != "" then $method else .merge.method end), head: $head, at: $now} | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
 }
 
-close_order() {
-  local root="$1" dest
+# Refuses unless the pull request in $1 is the work order's own: its branch $2, the gh user's,
+# and at a known commit. Nothing is merged or closed before this passes. $4 is the merge command.
+require_order_pr() {
+  local pr_json="$1" branch="$2" root="$3" again="$4" number pr_branch author pr_head
+  number=$(printf '%s' "$pr_json" | jq -r '.number // ""')
+  pr_branch=$(printf '%s' "$pr_json" | jq -r '.headRefName // ""')
+  author=$(printf '%s' "$pr_json" | jq -r '.author.login // ""')
+  pr_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid // ""')
+  [ "$pr_branch" = "$branch" ] || refuse "PR $number is for branch '$pr_branch', but the work order is for $branch (it is not this order's pull request)" \
+    "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>', which records the order's own, then run $again"
+  require_own_pr "$number" "$author" "$again"
+  case "$number:$pr_head" in
+    [0-9]*:[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;;
+    *) refuse "GitHub gave no number or commit for the pull request (merge must know exactly what it merges)" \
+         "check PR $number on GitHub, then run $again" ;;
+  esac
+}
+
+# Archives and removes the order once GitHub reports its pull request $3 merged at commit $5.
+close_merged_order() {
+  local root="$1" state_file="$2" pr_json="$3" method="$4" expected="$5" again="$6" number merged_head dest
+  require_order_pr "$pr_json" "$(jq -r '.branch' "$state_file")" "$root" "$again"
+  number=$(printf '%s' "$pr_json" | jq -r '.number')
+  merged_head=$(printf '%s' "$pr_json" | jq -r '.headRefOid')
+  [ -n "$expected" ] || refuse "PR $number is merged, but nothing local shows which commit the order ended at (closing it could drop work)" \
+    "ask the user to confirm that PR $number holds all the work, then run \"$GATE_SELF\" archive --root \"$root\" && \"$GATE_SELF\" clean --root \"$root\""
+  [ "$merged_head" = "$expected" ] || refuse "PR $number merged at ${merged_head:0:12}, but the order is at ${expected:0:12} (closing it would drop the difference)" \
+    "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>' to open a pull request for the later commits"
+  record_merge "$state_file" merged "$number" "$method" "$merged_head"
   dest=$(cmd_archive --root "$root")
+  [ -s "$dest" ] || refuse "the archive of the work order was not written (.factory/ was kept)" "fix the cause shown above, then run $again"
   cmd_clean --root "$root"
+  echo "merge: merged PR $number ($(printf '%s' "$pr_json" | jq -r '.url // ""'))."
   echo "merge: archived the work order to $dest and removed .factory/."
 }
 
@@ -984,12 +1025,15 @@ cmd_merge() {
   state_file="$root/.factory/state.json"
   [ -f "$state_file" ] || refuse "no active work order in $root (merge applies a work order's checks)" \
     "start a work order, which adopts the open pull request, or ask the user to merge it on GitHub"
+  require_readable_state "$state_file"
   unset GH_REPO
 
-  local again="\"$GATE_SELF\" merge --root \"$root\"" branch head pr_json pr_error="" number url state remote_head
+  local again="\"$GATE_SELF\" merge --root \"$root\"" branch head pr_json pr_error="" number url state remote_head selector
   branch=$(jq -r '.branch' "$state_file")
   head=$(git -C "$root" rev-parse HEAD)
-  pr_json=$(lookup_branch_pr "$root" "$(jq -r '.pr_number // ""' "$state_file")") || { pr_error="$pr_json"; pr_json='null'; }
+  # Look up the order's pull request, never that of whatever branch is checked out.
+  selector=$(jq -r '.pr_number // .branch' "$state_file")
+  pr_json=$(lookup_branch_pr "$root" "$selector") || { pr_error="$pr_json"; pr_json='null'; }
   number=$(printf '%s' "$pr_json" | jq -r '.number // ""')
   url=$(printf '%s' "$pr_json" | jq -r '.url // ""')
   state=$(printf '%s' "$pr_json" | jq -r '.state // ""')
@@ -997,13 +1041,10 @@ cmd_merge() {
 
   # Already merged (by a merge queue, or a run that was cut short): only the closeout is left.
   if [ "$state" = "MERGED" ]; then
-    local tip
-    tip=$(git -C "$root" rev-parse --verify -q "refs/heads/$branch") || tip="$remote_head"
-    [ "$tip" = "$remote_head" ] || refuse "PR $number merged at ${remote_head:0:12}, but $branch is at ${tip:0:12} (closing the order would drop the difference)" \
-      "run \"$GATE_SELF\" pr --root \"$root\" --title '<title>' --body-file '<file>' to open a pull request for the later commits"
-    record_merge "$state_file" merged "$number" "" "$remote_head"
-    echo "merge: PR $number is merged ($url)."
-    close_order "$root"
+    local expected
+    expected=$(git -C "$root" rev-parse --verify -q "refs/heads/$branch") || \
+      expected=$(jq -r '.merge.head // .last_pushed // ""' "$state_file")
+    close_merged_order "$root" "$state_file" "$pr_json" "" "$expected" "$again"
     return 0
   fi
 
@@ -1019,7 +1060,7 @@ cmd_merge() {
     *) refuse "PR $number is closed (someone decided not to merge it)" \
          "ask the user whether to reopen it (gh pr reopen $number), then run $again" ;;
   esac
-  require_own_pr "$number" "$(printf '%s' "$pr_json" | jq -r '.author.login')" "$again"
+  require_order_pr "$pr_json" "$branch" "$root" "$again"
   [ "$remote_head" = "$head" ] || refuse "PR $number is at ${remote_head:0:12} on GitHub, not at HEAD ${head:0:12} (merge publishes the reviewed commit only)" \
     "run \"$GATE_SELF\" push --root \"$root\", then run $again"
   local base pr_base
@@ -1027,11 +1068,21 @@ cmd_merge() {
   pr_base=$(printf '%s' "$pr_json" | jq -r '.baseRefName')
   [ "$pr_base" = "$base" ] || refuse "PR $number targets $pr_base, but the work order was reviewed against $base (merging would publish another range)" \
     "ask the user which base is right; gh pr edit $number --base $base sets it back, then run $again"
-  [ "$(printf '%s' "$pr_json" | jq -r '.mergeable // ""')" != "CONFLICTING" ] || \
-    refuse "PR $number conflicts with $base (GitHub cannot merge it)" \
-      "run git fetch origin and merge origin/$base into $branch, resolve the conflicts, validate, review and push, then run $again"
+  local mergeable draft
+  mergeable=$(printf '%s' "$pr_json" | jq -r '.mergeable // ""')
+  draft=$(printf '%s' "$pr_json" | jq -r '.isDraft | tostring')
+  case "$mergeable" in
+    MERGEABLE|UNKNOWN) ;; # UNKNOWN: GitHub is still computing it, and rejects the merge itself if it conflicts
+    CONFLICTING) refuse "PR $number conflicts with $base (GitHub cannot merge it)" \
+      "run git fetch origin and merge origin/$base into $branch, resolve the conflicts, validate, review and push, then run $again" ;;
+    *) refuse "GitHub gave no mergeable state for PR $number (got '$mergeable')" "check PR $number on GitHub, then run $again" ;;
+  esac
+  case "$draft" in
+    true|false) ;;
+    *) refuse "GitHub did not say whether PR $number is a draft (got '$draft')" "check PR $number on GitHub, then run $again" ;;
+  esac
 
-  local repo checks names method=""
+  local repo checks failing running passed workflows method=""
   repo=$(gh_read "$root" repo view --json owner,squashMergeAllowed,mergeCommitAllowed,rebaseMergeAllowed) || {
     echo "$repo" >&2
     refuse "could not read the repository's merge settings (merge picks an allowed method)" "fix the cause shown above, then run $again"
@@ -1043,27 +1094,40 @@ cmd_merge() {
          refuse "could not read the checks on PR $number (they must be green)" "fix the cause shown above, then run $again" ;;
     esac
   }
-  names=$(printf '%s' "$checks" | jq -r '[.[] | select(.bucket == "fail" or .bucket == "cancel") | .name] | join(", ")')
-  [ -z "$names" ] || refuse "checks on PR $number failed or were cancelled: $names (merge needs green checks)" \
-    "fix $names (procedures/10-pack.md, Step 4), then run $again"
-  names=$(printf '%s' "$checks" | jq -r '[.[] | select(.bucket != "pass" and .bucket != "skipping") | .name] | join(", ")')
-  [ -z "$names" ] || refuse "checks on PR $number are still running: $names (merge needs green checks)" \
-    "wait for $names to finish (gh pr checks $number --watch), then run $again"
-  if [ "$(printf '%s' "$checks" | jq '[.[] | select(.bucket == "pass")] | length')" -eq 0 ]; then
-    # No check passed. That is fine only on your own repository with no workflows to run.
-    if [ "$checks" != "[]" ] || [ "$(printf '%s' "$repo" | jq -r '.owner.login')" != "$GH_USER" ] \
-      || [ -n "$(git -C "$root" ls-tree -r --name-only HEAD -- .github/workflows)" ]; then
-      refuse "no check has passed on PR $number (an empty result is not a green one)" \
-        "wait for the checks to start and pass (gh pr checks $number --watch), then run $again"
-    fi
-  fi
-  method=$(printf '%s' "$repo" | jq -r 'if .squashMergeAllowed then "squash" elif .mergeCommitAllowed then "merge" elif .rebaseMergeAllowed then "rebase" else "" end')
+  [ "$(printf '%s' "$checks" | jq -r 'type == "array" and all(.[]; type == "object")' 2>/dev/null)" = "true" ] || \
+    refuse "gh pr checks printed no list of checks for PR $number (that is not a green result)" \
+      "run gh pr checks $number to see what is wrong, then run $again"
+  # "<how many>:<their names>", so a check without a name still counts.
+  local summary='"\(length):\(map(.name // "" | if . == "" then "(unnamed)" else . end) | join(", "))"'
+  failing=$(printf '%s' "$checks" | jq -r "map(select(.bucket == \"fail\" or .bucket == \"cancel\")) | $summary")
+  running=$(printf '%s' "$checks" | jq -r "map(select(.bucket | IN(\"pass\", \"skipping\", \"fail\", \"cancel\") | not)) | $summary")
+  passed=$(printf '%s' "$checks" | jq -r "map(select(.bucket == \"pass\")) | $summary")
+  [ "$failing" = "0:" ] || refuse "checks on PR $number failed or were cancelled: ${failing#*:} (merge needs green checks)" \
+    "fix ${failing#*:} (procedures/10-pack.md, Step 4), then run $again"
+  [ "$running" = "0:" ] || refuse "checks on PR $number are still running: ${running#*:} (merge needs green checks)" \
+    "wait for ${running#*:} to finish (gh pr checks $number --watch), then run $again"
+  case "$passed" in
+    [1-9]*) ;;
+    *)
+      # No check passed. That is fine only on your own repository with no workflows to run.
+      workflows=$(git -C "$root" ls-tree -r --name-only HEAD -- .github/workflows) || workflows="unreadable"
+      if [ "$(printf '%s' "$checks" | jq 'length')" != "0" ] || [ -n "$workflows" ] \
+        || [ "$(printf '%s' "$repo" | jq -r '.owner.login')" != "$GH_USER" ]; then
+        refuse "no check has passed on PR $number (an empty result is not a green one)" \
+          "wait for the checks to start and pass (gh pr checks $number --watch), then run $again"
+      fi ;;
+  esac
+  method=$(printf '%s' "$repo" | jq -r 'if .squashMergeAllowed == true then "squash" elif .mergeCommitAllowed == true then "merge" elif .rebaseMergeAllowed == true then "rebase" else "" end')
   [ -n "$method" ] || refuse "the repository allows no merge method (squash, merge and rebase are all off)" \
     "ask the user to allow a merge method in the repository settings, then run $again"
 
-  if [ "$(printf '%s' "$pr_json" | jq -r '.isDraft')" = "true" ]; then
+  # Recorded first: gh may delete the branch, after which only this finds the pull request.
+  record_merge "$state_file" started "$number" "$method" "$head"
+  local readied=""
+  if [ "$draft" = "true" ]; then
     (cd "$root" && gh pr ready "$number" >&2) || \
       refuse "gh pr ready failed (PR $number is still a draft)" "fix the cause shown above, then run $again"
+    readied=". PR $number was a draft and is now ready for review (gh pr ready $number --undo puts it back)"
   fi
   local merge_out failed="false"
   set -- pr merge "$number" "--$method" --match-head-commit "$head"
@@ -1080,45 +1144,71 @@ cmd_merge() {
     echo "$pr_json" >&2
     refuse "could not confirm whether PR $number merged" "fix the cause shown above, then run $again, which only closes the order if it did"
   }
-  if [ "$(printf '%s' "$pr_json" | jq -r '.state // ""')" = "MERGED" ]; then
-    record_merge "$state_file" merged "$number" "$method" "$head"
-    echo "merge: merged PR $number by $method ($url)."
-    close_order "$root"
+  state=$(printf '%s' "$pr_json" | jq -r '.state // ""')
+  if [ "$state" = "MERGED" ]; then
+    close_merged_order "$root" "$state_file" "$pr_json" "$method" "$head" "$again"
   elif [ "$failed" = "true" ]; then
-    refuse "GitHub did not merge PR $number (its message is above)" "fix that, then run $again"
-  else
-    record_merge "$state_file" queued "$number" "$method" "$head"
+    record_merge "$state_file" rejected "$number" "$method" "$head"
+    refuse "GitHub did not merge PR $number (its message is above)" "fix that, then run $again$readied"
+  elif [ "$state" = "OPEN" ]; then
+    # A queue merges by its own method, whatever was asked for.
+    record_merge "$state_file" queued "$number" queue "$head"
     echo "merge: PR $number is queued, not merged yet ($url). Next: when GitHub has merged it, run $again to close the order."
+  else
+    refuse "PR $number is neither merged nor open after the merge (GitHub says '$state')" "check PR $number on GitHub, then run $again"
   fi
 }
 
-# Prints why the gate's own merge in command $1 needs a person's approval, or nothing.
+# Prints why command $1 needs a person's approval before it runs the gate's own merge, or nothing.
+# A guard rail for ordinary invocations, not a security boundary: it matches loosely and asks
+# whenever it cannot tell. It does not chase commands built to get past it.
 merge_approval_reason() {
-  local cmd="$1" roots root state_file stakes mode why=""
-  local re='(factory-gate\.sh|\$\{?[A-Za-z_][A-Za-z_0-9]*\}?)["'"'"']?[[:space:]\\]+merge([^A-Za-z0-9_-]|$)'
-  [[ "$cmd" == *factory-gate.sh* && "$cmd" =~ $re ]] || return 0
-  # Every merge must carry its own --root, or it would be judged by another command's.
-  if [[ "$(printf '%s' "$cmd" | tr '\\\n' '  ' | sed -E 's/merge[[:space:]]+--root/ok/g')" =~ $re ]]; then
-    why="the merge has no --root of its own"
+  local cmd="$1" flat rest root="" state_file mode stakes f
+  local word='(^|[^A-Za-z0-9_./-])merge([^A-Za-z0-9_./-]|$)'
+  local redir='([[:space:]]*[0-9&]*[<>]+&?[[:space:]]*[^[:space:]<>]+)*'
+  local script='(factory-gate\.sh|[$][^[:space:]]*|[$][(][^)]*[)][^[:space:]]*|`[^`]*`[^[:space:]]*)'
+  local others='init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|pr|repin-inspect|check-cmd|session-start|archive|clean'
+  local git_merge='(^|[[:space:];&|(])git([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+merge([[:space:];&|)]|$)'
+  # Without quotes and line breaks, every ordinary spelling looks the same. Then drop plain git
+  # merges and the gate's other commands, whose arguments may well say "merge".
+  flat=$(printf '%s' "$cmd" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '  ')
+  rest=$(printf '%s\n' "$flat" | LC_ALL=C sed -E "s/$git_merge/ /g; s/$script$redir[[:space:]]+($others)([[:space:];&|)]|\$)/ /g")
+  [[ "$rest" =~ $word ]] || return 0
+  # The script may be named, or run through a variable or a substitution.
+  [[ "$rest" == *factory-gate.sh* || "$rest" =~ $script$redir[[:space:]]+merge([^A-Za-z0-9_./-]|$) ]] || return 0
+
+  approval_line() { echo "Factory: this merge needs a person's approval ($1). Next: approve it, or have the user run the command in their own terminal."; }
+  case "$flat" in
+    *GIT_DIR*|*GIT_WORK_TREE*|*GIT_COMMON_DIR*) approval_line "the command sets which repository git uses"; return 0 ;;
+  esac
+  # Exactly one merge with its own --root, and no other --root that could be the one that counts.
+  rest=$(printf '%s\n' "$rest" | LC_ALL=C sed -E 's/merge[[:space:]]+--root([[:space:]]|$)/ /')
+  if [[ "$rest" =~ $word || "$rest" == *--root* ]]; then
+    approval_line "the hook cannot tell which --root it is for"
+    return 0
   fi
-  roots=$(printf '%s\n' "$cmd" | grep -oE -- "--root[[:space:]]+(\"[^\"]*\"|'[^']*'|[^[:space:];&|\"']+)" \
-    | sed -E "s/^--root[[:space:]]+//; s/^[\"'](.*)[\"']\$/\\1/") || roots=""
-  # Anything the hook cannot resolve to one work order gets the approval prompt.
-  [ -n "$roots" ] || why="${why:-the command has no --root with a literal path}"
-  while [ -z "$why" ] && IFS= read -r root; do
-    state_file=""
-    case "$root" in /*) [ ! -d "$root" ] || state_file="$(resolve_root "$root")/.factory/state.json" ;; esac
-    if [ ! -f "$state_file" ]; then
-      why="no work order found at --root $root"
-      break
+  local literal='--root[[:space:]]+("([^"$`\\]*)"|'"'([^']*)'"'|([A-Za-z0-9_/.@%+:,-]+))([[:space:];&|)<>]|$)'
+  [[ "$cmd" =~ $literal ]] && root="${BASH_REMATCH[2]}${BASH_REMATCH[3]}${BASH_REMATCH[4]}"
+  case "$root" in
+    /*) root=$(resolve_root "$root") ;;
+    *) approval_line "its --root is not a literal absolute path"; return 0 ;;
+  esac
+  state_file="$root/.factory/state.json"
+  mode=$(jq -r '.mode // "full"' "$state_file" 2>/dev/null) || mode=""
+  stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
+  if [ -z "$mode" ] || [ -z "$stakes" ]; then
+    approval_line "no readable work order at $root"
+    return 0
+  fi
+  for f in "$HOME/.agents/factory.json" "$root/.agents/factory.json"; do
+    if [ -e "$f" ] && [ "$(jq -r 'type' "$f" 2>/dev/null)" != "object" ]; then
+      approval_line "$f is unreadable"
+      return 0
     fi
-    stakes=$(jq -r '.stakes_floor // .stakes // "standard"' "$state_file")
-    mode=$(jq -r '.mode // "full"' "$state_file")
-    if [ "$mode" = "no-auto-ship" ] || ! can_auto_ship "$stakes" "$(load_config_json "$(resolve_root "$root")")"; then
-      why="stakes $stakes, mode $mode, or auto_ship is off"
-    fi
-  done < <(printf '%s\n' "$roots")
-  [ -z "$why" ] || echo "Factory: this merge needs a person's approval ($why). Next: approve it, or have the user run the command in their own terminal."
+  done
+  if [ "$mode" != "full" ] || ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
+    approval_line "stakes $stakes, mode $mode, or auto_ship is off"
+  fi
 }
 
 parse_cmd_actions() {
@@ -1231,11 +1321,11 @@ cmd_check_cmd() {
   fi
 
   local verdict='{"decision":"allow","reason":""}' approval
-  approval=$(merge_approval_reason "$cmd")
+  approval=$(merge_approval_reason "$cmd") || approval="Factory: this merge may need a person's approval (the hook could not read the command). Next: approve it, or have the user run the command in their own terminal."
   [ -z "$approval" ] || verdict=$(jq -n --arg r "$approval" '{decision:"ask",reason:$r}')
 
   local actions_json count
-  actions_json=$(parse_cmd_actions "$cwd" "$cmd")
+  actions_json=$(parse_cmd_actions "$cwd" "$cmd") || { [ -n "$approval" ] && actions_json='[]'; }
   count=$(printf '%s' "$actions_json" | jq 'length')
   if [ "$count" -eq 0 ]; then
     printf '%s\n' "$verdict"
