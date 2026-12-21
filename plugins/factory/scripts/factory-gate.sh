@@ -391,7 +391,8 @@ publish_blockers() {
   out=$(require_publishable "$root" "$state_file" "$step" "\"$GATE_SELF\" $step --root \"$root\"" 2>&1) || printf '%s\n' "$out"
   used=$(jq -r '.push_count // 0' "$state_file")
   max=$(jq -r '.max_pushes // 6' "$state_file")
-  if [ "$step" = "push" ] && [ "$used" -ge "$max" ]; then
+  if [ "$step" = "push" ] && [ "$used" -ge "$max" ] \
+    && [ "$(jq -r '.last_pushed // ""' "$state_file")" != "$(git -C "$root" rev-parse HEAD 2>/dev/null)" ]; then
     echo "Factory: the push budget is used up ($used of $max pushes). Next: stop and escalate to the user (Andon Cord)."
   fi
 }
@@ -1230,8 +1231,10 @@ cmd_merge() {
   record_merge "$state_file" started "$number" "$method" "$head"
   local readied=""
   if [ "$draft" = "true" ]; then
-    (cd "$root" && gh pr ready "$number" >&2) || \
+    (cd "$root" && gh pr ready "$number" >&2) || {
+      record_merge "$state_file" rejected "$number" "$method" "$head"
       refuse "gh pr ready failed (PR $number is still a draft)" "fix the cause shown above, then run $again"
+    }
     readied=". PR $number was a draft and is now ready for review (gh pr ready $number --undo puts it back)"
   fi
   local merge_out failed="false"
@@ -1317,53 +1320,47 @@ merge_approval_reason() {
 
 # TEMPORARY, pending the owner's decision. The hook does not police raw git and gh commands, with this one
 # exception: a raw merge that the hook stopped before it was reduced to the ask above still needs a person.
-# Prints why command $2, run from directory $1, does, or nothing. It matches loosely, like the ask above.
+# Prints why command $2, run from directory $1, does, or nothing. It does not parse the command: any text
+# that holds a merge counts, wherever it is and whatever is around it, so a mere mention can ask too.
 # To drop it: delete this function, its line in cmd_check_cmd, and section 24k of the tests.
 raw_merge_reason() {
-  local dir="$1" cmd="$2" harness="$3" flat rest="$2" target root state_file stakes bad_config why=""
-  [[ "$cmd" == *gh*merge* ]] || return 0
-  # Where a command can start: at a separator, after a shell word, or after a variable assignment.
-  local at='(^|[;&|({`!]|(^|[[:space:]])(command|env|sudo|exec|time|then|do|else)[[:space:]]|[A-Za-z_][A-Za-z0-9_]*=[^;&|]*[[:space:]])[[:space:]]*([^;&|]*/)?gh[[:space:]]+'
-  local continued=$'\\\n'
-  local flags='(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*'
-  local pr_merge="$at${flags}pr[[:space:]]+${flags}merge([^A-Za-z0-9_-]|\$)"
-  local api_merge="$at${flags}api[[:space:]][^;|]*/pulls/[^;|]*/merge([^A-Za-z0-9_-]|\$)"
-  flat=${cmd//"$continued"/ }
-  flat=$(printf '%s' "$flat" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '; ')
-  [[ "$flat" =~ $pr_merge || "$flat" =~ $api_merge ]] || return 0
+  local root state_file stakes bad_config known needs_person="false" flat
+  # Quotes and backslashes go, line breaks become spaces: every ordinary spelling then looks the same.
+  flat=" $(printf '%s' "$2" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '  ') "
+  local pr_merge='[^[:alnum:]_]gh[[:space:]](.*[[:space:]])?pr[[:space:]]+(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*merge[^[:alnum:]_-]'
+  if ! [[ "$flat" =~ $pr_merge ]]; then
+    [[ "$flat" == *gh*api*/pulls/* && "$flat" == *gh*api*/merge* ]] || return 0
+  fi
 
-  # The hook's directory, then each one the command changes to: any of them may be where it merges.
-  local cd_to='(^|[^A-Za-z0-9_./-])cd[[:space:]]+(--[[:space:]]+)?("([^"]*)"|'"'([^']*)'"'|(([^[:space:];&|)\\]|\\.)+))'
-  while :; do
-    root=$(resolve_root "$dir")
-    state_file="$root/.factory/state.json"
-    if [ ! -f "$state_file" ]; then
-      # Codex cannot ask, and has always let this through.
-      [ "$harness" = "codex" ] || why="no work order at $root"
+  root=$(resolve_root "$1")
+  state_file="$root/.factory/state.json"
+  if [ ! -f "$state_file" ]; then
+    known="there is no work order in the hook's directory"
+  else
+    stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
+    bad_config=$(unreadable_config "$root")
+    needs_person="true"
+    if ! check_stamp_fresh "$root"; then
+      known="its validation stamp is stale"
+    elif [ -n "$bad_config" ]; then
+      known="$bad_config is unreadable"
+    elif ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
+      known="stakes ${stakes:-unknown}, or auto_ship is off"
     else
-      stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
-      bad_config=$(unreadable_config "$root")
-      if ! check_stamp_fresh "$root"; then
-        why="the validation stamp at $root is stale"
-      elif [ -n "$bad_config" ]; then
-        why="$bad_config is unreadable"
-      elif ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
-        why="stakes ${stakes:-unknown}, or auto_ship is off"
-      fi
+      known="it may auto-ship"
+      needs_person="false"
     fi
-    if [ -n "$why" ]; then
-      echo "Factory: this raw merge needs a person's approval ($why). Next: use the gate's merge command for a work order; otherwise approve it, or have the user run the command in their own terminal."
-      return 0
-    fi
-    [[ "$rest" =~ $cd_to ]] || return 0
-    target="${BASH_REMATCH[4]}${BASH_REMATCH[5]}${BASH_REMATCH[6]//\\/}"
-    rest="${rest#*"${BASH_REMATCH[0]}"}"
-    case "$target" in
-      /*) dir="$target" ;;
-      "~"*) dir="$HOME${target#"~"}" ;;
-      *) dir="$dir/$target" ;;
-    esac
-  done
+    known="the order in the hook's directory: $known"
+  fi
+
+  # Claude and Antigravity always ask. Codex cannot ask, only deny, so it lets a merge through unless the
+  # order here needs a person, or the command may be aimed at another repository than this one.
+  if [ "$3" = "codex" ] && [ "$needs_person" = "false" ]; then
+    local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE'
+    [[ "$flat" =~ $elsewhere ]] || return 0
+    known="it may be aimed at another repository, so the hook cannot tell whose order applies"
+  fi
+  echo "Factory: a raw pull request merge needs a person's approval ($known). Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal."
 }
 
 # The hook's verdict on a shell command: allow, or ask before a merge that a person has to approve.

@@ -700,6 +700,8 @@ review6 clean
 check "blocked_by is empty once push would run" "" "$(blocked6)"
 jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
 check_contains "blocked_by names a used-up push budget" "Factory: the push budget is used up (6 of 6 pushes)" "$(blocked6)"
+jq --arg h "$(git -C "$REPO6" rev-parse HEAD)" '.last_pushed = $h' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+check "a used-up push budget blocks nothing once HEAD is pushed" "" "$(blocked6)"
 bash "$GATE" advance --root "$REPO6" --step pack >/dev/null
 bash "$GATE" stamp-fail --root "$REPO6" >/dev/null
 check_contains "blocked_by also covers the publishing step under way" "Factory: the validation stamp does not match this tree" "$(blocked6)"
@@ -1401,6 +1403,12 @@ echo "HTTP 502" > "$GH7/view_error"
 dest=$(archive9); rc=$?
 check "archive does not need the lookup" "0 yes" "$rc $([ -s "$dest" ] && echo yes || echo no)"
 check_contains "a failed lookup is said, not hidden" "Note: could not check how PR 5 was merged (HTTP 502). Next: check it on GitHub." "$(cat "$T/archive.err")"
+order9; echo "HTTP 403" > "$GH7/ready_error"
+merge9 >/dev/null
+check "a failed gh pr ready is recorded as a merge that did not happen" "rejected" "$(jq -r '.merge.result' "$ST9")"
+pr9 '.state="MERGED"'
+archive9 >/dev/null
+check "an outside merge after a failed gh pr ready is noted" "$rawnote9" "$(cat "$T/archive.err")"
 order9; pr9 '.state="MERGED"'
 out=$(merge9); rc=$?
 check "merge closes an order whose PR was merged without it" "0 no" "$rc $([ -e "$REPO9/.factory" ] && echo yes || echo no)"
@@ -1472,7 +1480,7 @@ out=$(codex_pre "$T" "\"$GATE\" merge --root \"$HIGH9\"" 2>&1)
 check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
 
 # 24k. TEMPORARY, pending the owner's decision: raw merges that a person had to approve before the hook
-# shrink still ask. To drop it, delete this section, rawmerge9, raw_merge_reason and its line in cmd_check_cmd.
+# shrink still need one. To drop it, delete this section, rawmerge9, raw_merge_reason and its line in cmd_check_cmd.
 RAW9="$T/raw repo"
 git init -q -b main "$RAW9"
 git -C "$RAW9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
@@ -1480,32 +1488,42 @@ bash "$GATE" init --root "$RAW9" --task "Raw" --stakes standard --tier 2 >/dev/n
 rawmerge9 "stale stamp" "$RAW9" "ask force_ask 2" "gh pr merge 5 --squash"
 bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
 bash "$GATE" stamp-begin --root "$HIGH9" >/dev/null && bash "$GATE" stamp-clean --root "$HIGH9" >/dev/null
-rawmerge9 "an order that may auto-ship" "$RAW9" "allow allow 0" "gh pr merge 5 --squash"
+# Claude and Antigravity ask before every raw merge. Codex cannot ask, so it denies only when the order here needs a person.
+rawmerge9 "an order that may auto-ship" "$RAW9" "ask force_ask 0" "gh pr merge 5 --squash"
 rawmerge9 "high stakes" "$HIGH9" "ask force_ask 2" "gh pr merge 5 --squash"
 for c in '{"auto_ship":false}' '{"auto_ship_max_stakes":"low"}'; do
   echo "$c" > "$GH7/home/.agents/factory.json"
   rawmerge9 "config $c" "$RAW9" "ask force_ask 2" "gh pr merge 5"
 done
 rm "$GH7/home/.agents/factory.json"
-# Without a work order Codex, which cannot ask, lets it through, as before.
 while IFS= read -r c; do
   rawmerge9 "no work order" "$NO_FACT" "ask force_ask 0" "$c"
-done < <(printf '%s\n' 'gh pr merge 5 --squash' 'gh pr merge' '"gh" pr '"'merge'"' 5' '/usr/local/bin/gh pr merge 5' \
-  'GH_TOKEN="a b" gh pr merge 5' 'gh -R o/r pr merge 5' 'gh pr -R o/r merge 5' 'yes | gh pr merge 5' \
-  'git push&&gh pr merge 5' 'for n in 1 2; do gh pr merge $n; done' 'out=$(gh pr merge 5 2>&1)' \
-  'gh api -X PUT repos/o/r/pulls/5/merge' 'gh api "repos/o/r/pulls/$N/merge" --method PUT')
-rawmerge9 "no work order" "$NO_FACT" "ask force_ask 0" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
-rawmerge9 "cd into a high-stakes order" "$RAW9" "ask force_ask 2" "cd \"$HIGH9\" && gh pr merge 5"
-rawmerge9 "a relative cd" "$RAW9" "ask force_ask 2" "cd .. && cd 'high repo' && gh pr merge 5"
-rawmerge9 "an escaped cd" "$RAW9" "ask force_ask 2" "cd ../high\\ repo; gh pr merge 5"
-rawmerge9 "cd out of the order" "$RAW9" "ask force_ask 0" "cd \"$NO_FACT\" && gh pr merge 5"
-rawmerge9 "cd through a variable" "$RAW9" "ask force_ask 0" 'cd "$DIR" && gh pr merge 5'
-for c in 'git commit -m "docs: explain gh pr merge"' 'gh pr view 5 --json mergeable' 'gh pr list --search merge' \
-  'gh api repos/o/r/pulls/5' 'git merge main' 'gh pr view 5 && git merge main' 'grep -rn "gh pr merge" docs'; do
-  rawmerge9 "not a merge" "$NO_FACT" "allow allow 0" "$c"
+  rawmerge9 "high stakes" "$HIGH9" "ask force_ask 2" "$c"
+done < <(printf '%s\n' 'gh pr merge' '"gh" pr '"'merge'"' 5' '/usr/local/bin/gh pr merge 5' 'GH_TOKEN="a b" gh pr merge 5' \
+  'yes | gh pr merge 5' 'git push&&gh pr merge 5' 'for n in 1 2; do gh pr merge $n; done' 'out=$(gh pr merge 5 2>&1)' \
+  'gh pr merge 5 --subject "fix: a; b | c"' 'gh api -X PUT repos/o/r/pulls/5/merge' 'gh api "repos/o/r/pulls/$N/merge" --method PUT' \
+  'gh api -X PUT -f commit_title="fix: a; b" repos/o/r/pulls/5/merge' 'gh api -X PUT -f commit_title="a | b" repos/o/r/pulls/5/merge' \
+  'gh api -X PUT -f commit_title="a & b" repos/o/r/pulls/5/merge')
+rawmerge9 "a line break in a value" "$HIGH9" "ask force_ask 2" "$(printf 'gh api -X PUT -f commit_message="line1\nline2" repos/o/r/pulls/5/merge')"
+rawmerge9 "a continued line" "$HIGH9" "ask force_ask 2" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
+# The hook reads no paths. When the command may be aimed at another repository, Codex denies.
+while IFS= read -r c; do
+  rawmerge9 "maybe another repository" "$RAW9" "ask force_ask 2" "$c"
+done < <(printf '%s\n' "cd \"$HIGH9\" && gh pr merge 5" "cd $T/\"high repo\" && gh pr merge 5" "cd \"$RAW9\"/../\"high repo\" && gh pr merge 5" \
+  "cd .. && cd 'high repo' && gh pr merge 5" "cd ../high\\ repo; gh pr merge 5" 'cd "$DIR" && gh pr merge 5' "(cd \"$HIGH9\"; gh pr merge 5)" \
+  "pushd \"$HIGH9\" && gh pr merge 5" 'gh -R o/r pr merge 5' 'gh pr -R o/r merge 5' 'gh pr merge 5 -Ro/r' 'gh pr merge 5 -sR o/r' \
+  'gh pr merge 5 --repo=o/r' 'GH_REPO=o/r gh pr merge 5' "GIT_DIR=\"$HIGH9/.git\" gh pr merge 5" 'GIT_WORK_TREE=/x gh pr merge 5' 'git -C /x fetch; gh pr merge 5')
+# A mention may ask; commands that hold no merge do not.
+rawmerge9 "only a mention" "$RAW9" "ask force_ask 0" 'git commit -m "docs: explain gh pr merge"'
+for c in 'gh pr view 5 --json mergeable' 'gh pr list --search merge' 'gh api repos/o/r/pulls/5' 'git merge main' 'gh pr view 5 && git merge main' "cd \"$HIGH9\" && gh pr checks 5"; do
+  rawmerge9 "not a merge" "$HIGH9" "allow allow 0" "$c"
 done
-out=$(codex_pre "$HIGH9" "gh pr merge 5" 2>&1)
-check_contains "the raw merge ask names the next step" "Next: use the gate's merge command for a work order; otherwise approve it, or have the user run the command in their own terminal" "$out"
+out=$(claude_pre "$HIGH9" "gh pr merge 5" | jq -r '.hookSpecificOutput.permissionDecisionReason')
+check_contains "the raw merge ask says what it knows of the order here" "(the order in the hook's directory: stakes high, or auto_ship is off)" "$out"
+check_contains "the raw merge ask names the next step" "Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal." "$out"
+out=$(codex_pre "$RAW9" "cd /x && gh pr merge 5" 2>&1)
+check_contains "the Codex denial says why" "it may be aimed at another repository, so the hook cannot tell whose order applies" "$out"
+check_contains "the Codex denial names who runs it" "have the owner run it in their own terminal" "$out"
 
 # 24j. GIT_DIR and GIT_WORK_TREE cannot point a gate command at another repository than --root
 got=$(GIT_DIR="$HIGH9/.git" GIT_WORK_TREE="$HIGH9" FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO9" --json | jq -r .root)
