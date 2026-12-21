@@ -16,7 +16,7 @@ Box and label the validated, inspected commit onto the remote, watch CI, and han
    - Write the PR body to `.factory/pr-body.md` (never heredocs) containing:
      - `## Summary` (2–5 bullets from blueprint/log)
      - `## Validation` (exact commands run + results)
-     - `## Inspection` (reviewer provider provenance, blockers fixed, any dismissed blockers verbatim with rebuttal, carried `Nit:` items)
+     - `## Inspection` (reviewer provider provenance, blockers fixed, any dismissed blockers verbatim with rebuttal, carried `Nit:` items unless the nit policy is `fix-or-drop` — see `commit-conventions`)
    - Create PR via `gh pr create --title "<title>" --body-file .factory/pr-body.md --base <base>` (use `--draft` when `auto_ship_allowed` is `false`, which is always the case in `no-auto-ship` mode; ready PR when `auto_ship_allowed` is `true`).
 4. **CI Watch & Bounded Self-Heal (<=2 cycles):**
    - Wait briefly for checks to register, then inspect `gh pr checks`. Treat empty check rollups on repos with configured workflows as `pending`/`unknown`, never green.

@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Ship — Merge & Closeout
 
 Close an open, validated PR cleanly without touching worktree or editor lifecycle.
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 
 ## Workflow
 

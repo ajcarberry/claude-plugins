@@ -10,6 +10,7 @@ disable-model-invocation: true
 # Kaizen — Harness Hardening Loop
 
 Turn a real defect, surprise, or recurring review finding into a permanent factory upgrade so that *class* of failure cannot recur. Run only when something actually escaped or tripped QA — never as empty ceremony on clean runs.
+Follow the shell rules in `commit-conventions` (Project Overrides) in every command you run.
 
 ## Workflow
 
