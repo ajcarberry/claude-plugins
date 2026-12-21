@@ -1480,12 +1480,21 @@ out=$(codex_pre "$T" "\"$GATE\" merge --root \"$HIGH9\"" 2>&1)
 check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
 
 # 24k. TEMPORARY, pending the owner's decision: raw merges that a person had to approve before the hook
-# shrink still need one. To drop it, delete this section, rawmerge9, raw_merge_reason and its line in cmd_check_cmd.
+# shrink still need one. To drop it, delete this section, rawmerge9, raw_merge_reason and the raw lines in cmd_check_cmd.
 RAW9="$T/raw repo"
 git init -q -b main "$RAW9"
 git -C "$RAW9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
 bash "$GATE" init --root "$RAW9" --task "Raw" --stakes standard --tier 2 >/dev/null
-rawmerge9 "stale stamp" "$RAW9" "ask force_ask 2" "gh pr merge 5 --squash"
+# A stale stamp here denies on every hook, wherever the command goes, and also next to a gate merge that would ask.
+for c in "gh pr merge 5 --squash" "gh api -X PUT repos/o/r/pulls/5/merge" "cd \"$NO_FACT\" && gh pr merge 5" \
+  "\"$GATE\" merge --root \"$HIGH9\"; gh pr merge 5"; do
+  rawmerge9 "stale stamp" "$RAW9" "exit2 deny 2" "$c"
+done
+rawmerge9 "not a merge, stale stamp" "$RAW9" "allow allow 0" "gh pr view 5 && git push"
+out=$(claude_pre "$RAW9" "gh pr merge 5" 2>&1)
+check_contains "the stale-stamp denial names the fix" "Next: run validation (procedures/08-validate.md), then use the gate's merge command; if the command only mentions a merge, put that text in a file." "$out"
+check_not_contains "the stale-stamp denial never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
+check_contains "Antigravity gets the same reason" "Next: run validation (procedures/08-validate.md)" "$(agy_pre "$RAW9" "gh pr merge 5" | jq -r .reason)"
 bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
 bash "$GATE" stamp-begin --root "$HIGH9" >/dev/null && bash "$GATE" stamp-clean --root "$HIGH9" >/dev/null
 # Claude and Antigravity ask before every raw merge. Codex cannot ask, so it denies only when the order here needs a person.
@@ -1506,6 +1515,11 @@ done < <(printf '%s\n' 'gh pr merge' '"gh" pr '"'merge'"' 5' '/usr/local/bin/gh 
   'gh api -X PUT -f commit_title="a & b" repos/o/r/pulls/5/merge')
 rawmerge9 "a line break in a value" "$HIGH9" "ask force_ask 2" "$(printf 'gh api -X PUT -f commit_message="line1\nline2" repos/o/r/pulls/5/merge')"
 rawmerge9 "a continued line" "$HIGH9" "ask force_ask 2" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
+for m in no-auto-ship local-only plan-only; do
+  jq --arg m "$m" '.mode = $m' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"
+  rawmerge9 "mode $m" "$RAW9" "ask force_ask 2" "gh pr merge 5"
+done
+jq '.mode = "full"' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"
 # The hook reads no paths. When the command may be aimed at another repository, Codex denies.
 while IFS= read -r c; do
   rawmerge9 "maybe another repository" "$RAW9" "ask force_ask 2" "$c"
@@ -1519,7 +1533,7 @@ for c in 'gh pr view 5 --json mergeable' 'gh pr list --search merge' 'gh api rep
   rawmerge9 "not a merge" "$HIGH9" "allow allow 0" "$c"
 done
 out=$(claude_pre "$HIGH9" "gh pr merge 5" | jq -r '.hookSpecificOutput.permissionDecisionReason')
-check_contains "the raw merge ask says what it knows of the order here" "(the order in the hook's directory: stakes high, or auto_ship is off)" "$out"
+check_contains "the raw merge ask says what it knows of the order here" "(the order in the hook's directory: stakes high, mode full, or auto_ship is off)" "$out"
 check_contains "the raw merge ask names the next step" "Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal." "$out"
 out=$(codex_pre "$RAW9" "cd /x && gh pr merge 5" 2>&1)
 check_contains "the Codex denial says why" "it may be aimed at another repository, so the hook cannot tell whose order applies" "$out"

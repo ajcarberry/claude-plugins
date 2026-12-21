@@ -33,5 +33,9 @@ case "$DECISION" in
     jq -n --arg r "$REASON" '{hookSpecificOutput:{hookEventName:"PreToolUse",permissionDecision:"ask",permissionDecisionReason:$r}}'
     exit 0
     ;;
+  deny)
+    printf '%s\n' "$REASON" >&2
+    exit 2
+    ;;
 esac
 exit 0

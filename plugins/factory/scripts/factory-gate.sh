@@ -1320,11 +1320,11 @@ merge_approval_reason() {
 
 # TEMPORARY, pending the owner's decision. The hook does not police raw git and gh commands, with this one
 # exception: a raw merge that the hook stopped before it was reduced to the ask above still needs a person.
-# Prints why command $2, run from directory $1, does, or nothing. It does not parse the command: any text
-# that holds a merge counts, wherever it is and whatever is around it, so a mere mention can ask too.
-# To drop it: delete this function, its line in cmd_check_cmd, and section 24k of the tests.
+# Prints "ask" or "deny" and the reason when command $2, run from directory $1, holds one, or nothing. It does
+# not parse the command: any text that holds a merge counts, whatever is around it, so a mere mention does too.
+# To drop it: delete this function, the raw lines in cmd_check_cmd, and section 24k of the tests.
 raw_merge_reason() {
-  local root state_file stakes bad_config known needs_person="false" flat
+  local root state_file stakes mode bad_config known needs_person="false" flat
   # Quotes and backslashes go, line breaks become spaces: every ordinary spelling then looks the same.
   flat=" $(printf '%s' "$2" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '  ') "
   local pr_merge='[^[:alnum:]_]gh[[:space:]](.*[[:space:]])?pr[[:space:]]+(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*merge[^[:alnum:]_-]'
@@ -1338,14 +1338,16 @@ raw_merge_reason() {
     known="there is no work order in the hook's directory"
   else
     stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
+    mode=$(jq -r '.mode // "full"' "$state_file" 2>/dev/null) || mode="unknown"
     bad_config=$(unreadable_config "$root")
     needs_person="true"
     if ! check_stamp_fresh "$root"; then
-      known="its validation stamp is stale"
+      echo "deny Factory: this command holds a raw pull request merge, but the validation stamp of the work order here is stale (only validated code is merged). Next: run validation (procedures/08-validate.md), then use the gate's merge command; if the command only mentions a merge, put that text in a file."
+      return 0
     elif [ -n "$bad_config" ]; then
       known="$bad_config is unreadable"
-    elif ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
-      known="stakes ${stakes:-unknown}, or auto_ship is off"
+    elif [ "$mode" != "full" ] || ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
+      known="stakes ${stakes:-unknown}, mode $mode, or auto_ship is off"
     else
       known="it may auto-ship"
       needs_person="false"
@@ -1353,18 +1355,18 @@ raw_merge_reason() {
     known="the order in the hook's directory: $known"
   fi
 
-  # Claude and Antigravity always ask. Codex cannot ask, only deny, so it lets a merge through unless the
+  # From here on Claude and Antigravity always ask. Codex cannot ask, only deny, so it lets a merge through unless the
   # order here needs a person, or the command may be aimed at another repository than this one.
   if [ "$3" = "codex" ] && [ "$needs_person" = "false" ]; then
     local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE'
     [[ "$flat" =~ $elsewhere ]] || return 0
     known="it may be aimed at another repository, so the hook cannot tell whose order applies"
   fi
-  echo "Factory: a raw pull request merge needs a person's approval ($known). Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal."
+  echo "ask Factory: a raw pull request merge needs a person's approval ($known). Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal."
 }
 
 # The hook's verdict on a shell command: allow, or ask before a merge that a person has to approve.
-# It never denies. push, pr and merge check what they publish themselves.
+# push, pr and merge check what they publish themselves. Only the temporary raw merge check can deny.
 cmd_check_cmd() {
   require_jq
   local cwd="$PWD" cmd="" harness="claude"
@@ -1383,9 +1385,14 @@ cmd_check_cmd() {
   fi
 
   local approval unread="Factory: this merge may need a person's approval (the hook could not read the command). Next: approve it, or have the user run the command in their own terminal."
+  local raw decision=allow
   approval=$(merge_approval_reason "$cmd") || approval="$unread"
-  [ -n "$approval" ] || approval=$(raw_merge_reason "$cwd" "$cmd" "$harness") || approval="$unread"
-  jq -n --arg r "$approval" '{decision: (if $r == "" then "allow" else "ask" end), reason: $r}'
+  [ -z "$approval" ] || decision=ask
+  raw=$(raw_merge_reason "$cwd" "$cmd" "$harness") || raw="ask $unread"
+  case "$decision $raw" in
+    *" deny "*|"allow ask "*) decision="${raw%% *}"; approval="${raw#* }" ;;
+  esac
+  jq -n --arg d "$decision" --arg r "$approval" '{decision: $d, reason: $r}'
 }
 
 cmd_session_start() {

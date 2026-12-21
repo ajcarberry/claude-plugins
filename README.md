@@ -26,7 +26,7 @@ One self-contained plugin (`plugins/factory/`) with **8 Active entrypoint skills
 
 * **Raw `git` and `gh` commands are not policed.** The checks live in the gate's own `push`, `pr`, and `merge` commands, which the stations use. An agent that types `git push` or `gh pr create` directly skips them, and nothing stops it. The gate notices afterwards: `status`, `next`, and session start note a push or pull request made without it, and `archive` notes a merge made without it.
 * **The merge confirmation is a guard rail, not a security boundary.** A hook asks before the gate's own `merge` when a person has to approve it (Codex cannot ask, so it denies and you run the command). It is there for an agent following the procedure; a command built to get past it will.
-* **For now, one exception:** the hook also asks before any command whose text holds a raw `gh pr merge` or `gh api .../pulls/.../merge`, in every repository, even when it is only a mention. Codex denies it instead when the work order there needs a person or the command may be aimed at another repository, and otherwise lets it through.
+* **For now, one exception:** the hook also asks before any command whose text holds a raw `gh pr merge` or `gh api .../pulls/.../merge`, in every repository, even when it is only a mention. In a work order whose validation stamp is stale it denies the command. Codex, which cannot ask, also denies it when the work order there needs a person or the command may be aimed at another repository, and otherwise lets it through.
 * **Branch protection is the backstop.** Protect `main` with branch rules on every repository where an unreviewed merge would hurt, and always on high-stakes ones.
 
 ### Entrypoint Skills
