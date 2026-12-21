@@ -856,12 +856,26 @@ printf '%s\n' '#!/bin/bash' \
   '  "pr create"|"pr edit") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log"' \
   '    [ ! -s "$GH7/write_error" ] || { cat "$GH7/write_error" >&2; exit 1; }' \
   '    echo "https://github.com/o/r/pull/41" ;;' \
+  '  "pr checks") [ ! -s "$GH7/checks_error" ] || { cat "$GH7/checks_error" >&2; exit 1; }' \
+  '    [ -s "$GH7/checks" ] || { echo "no checks reported on the feat/merge branch" >&2; exit 1; }; cat "$GH7/checks" ;;' \
+  '  "repo view") cat "$GH7/repo" ;;' \
+  '  "pr ready") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log" ;;' \
+  '  "pr merge") printf "[%s]" "$@" >> "$GH7/log"; echo >> "$GH7/log"' \
+  '    mode=$(cat "$GH7/merge_mode" 2>/dev/null)' \
+  '    case "$mode $*" in' \
+  '      reject*) echo "GraphQL: Required status check is expected" >&2; exit 1 ;;' \
+  '      requeue*) echo "! Pull request o/r#5 is already queued to merge" >&2; exit 1 ;;' \
+  '      queue*--delete-branch*) echo "X Cannot use -d or --delete-branch when merge queue enabled" >&2; exit 1 ;;' \
+  '      queue*) exit 0 ;;' \
+  '    esac' \
+  '    sed "s/OPEN/MERGED/" "$GH7/pr" > "$GH7/pr.new" && mv "$GH7/pr.new" "$GH7/pr"' \
+  '    [ "$mode" != late_error ] || { echo "failed to delete local branch" >&2; exit 1; } ;;' \
   '  *) echo "unexpected gh call: $*" >&2; exit 1 ;;' \
   'esac' > "$GH7/bin/gh"
 chmod +x "$GH7/bin/gh"
 export GH7
 gh7_reset() {
-  rm -f "$GH7"/pr "$GH7"/view_error "$GH7"/write_error "$GH7"/log
+  rm -f "$GH7"/pr "$GH7"/view_error "$GH7"/write_error "$GH7"/log "$GH7"/checks_error "$GH7"/merge_mode
   echo "me" > "$GH7/user"
 }
 open_pr7() { printf '{"number":%s,"url":"https://github.com/o/r/pull/%s","state":"%s","author":{"login":"%s"}}\n' "$1" "$1" "$2" "$3" > "$GH7/pr"; }
@@ -1059,6 +1073,178 @@ check "status ignores GH_REPO" "unset" "$(cat "$GH7/repo_env")"
 git -C "$REPO7" remote rename origin gone7 && git -C "$REPO7" remote remove gone7
 echo "no git remotes found" > "$GH7/view_error"
 check "a repository with no remote has no PR" "false" "$(field7 foreign_pr)"
+
+# 24. merge: merges the order's pull request after fresh checks, then closes the order
+REPO9="$T/merge repo"
+ORIGIN9="$T/merge origin.git"
+git init -q --bare "$ORIGIN9"
+git init -q -b main "$REPO9"
+git -C "$REPO9" config user.email "test@example.com"
+git -C "$REPO9" config user.name "Test"
+git -C "$REPO9" remote add origin "$ORIGIN9"
+echo "1" > "$REPO9/x.txt"
+git -C "$REPO9" add x.txt && git -C "$REPO9" commit -q -m "init"
+git -C "$REPO9" push -q origin main
+git -C "$REPO9" checkout -q -b feat/merge
+echo "2" >> "$REPO9/x.txt" && git -C "$REPO9" commit -qam "change"
+ST9="$REPO9/.factory/state.json"
+ARCHIVE9="$REPO9/.git/factory-archive"
+merge9() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" merge --root "$REPO9" 2>&1; }
+# The PR as GitHub reports it: number 5, mine, open, a draft, at the current HEAD. $1 is a jq edit.
+pr9() {
+  jq -n --arg h "$(git -C "$REPO9" rev-parse HEAD)" \
+    '{number:5,url:"https://github.com/o/r/pull/5",state:"OPEN",isDraft:true,author:{login:"me"},headRefOid:$h,baseRefName:"main",mergeable:"MERGEABLE"}' \
+    | jq -c "${1:-.}" > "$GH7/pr"
+}
+repo9() { jq -nc "{owner:{login:\"me\"},squashMergeAllowed:true,mergeCommitAllowed:true,rebaseMergeAllowed:true} | ${1:-.}" > "$GH7/repo"; }
+# A validated, reviewed order with an open PR and green checks: every test changes one thing.
+order9() {
+  gh7_reset
+  bash "$GATE" clean --root "$REPO9"
+  bash "$GATE" init --root "$REPO9" --task "Merge" --base main --tier 2 --stakes standard "$@" >/dev/null
+  bash "$GATE" stamp-begin --root "$REPO9" >/dev/null && bash "$GATE" stamp-clean --root "$REPO9" >/dev/null
+  review9 clean
+  pr9; repo9
+  echo '[{"name":"test","bucket":"pass"},{"name":"docs","bucket":"skipping"}]' > "$GH7/checks"
+}
+review9() { bash "$GATE" record-review --root "$REPO9" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+# Runs merge, expecting a refusal whose Next: contains $2, that changes nothing on GitHub or in the order.
+refuses9() {
+  local got code
+  got=$(merge9); code=$?
+  check "merge refuses: $1" "1" "$code"
+  check_contains "merge names the fix: $1" "$2" "$(printf '%s' "$got" | grep -o 'Next: .*')"
+  check "merge writes nothing: $1" "none" "$(gh7_log)"
+}
+
+# 24a. The order, its mode, stamp and review
+bash "$GATE" clean --root "$REPO9"
+gh7_reset
+refuses9 "no work order" "Next: start a work order, which adopts the open pull request"
+for m in local-only plan-only; do
+  order9 --mode "$m"
+  refuses9 "$m mode" "Next: ask the user before publishing"
+done
+order9; bash "$GATE" stamp-fail --root "$REPO9"
+refuses9 "stale stamp" "Next: run validation (procedures/08-validate.md)"
+order9; review9 blocked
+refuses9 "latest review blocked" "Next: fix the blockers, validate, then run \"$GATE\" brief --root"
+
+# 24b. The pull request
+order9; rm "$GH7/pr"
+refuses9 "no pull request" "Next: run \"$GATE\" pr --root"
+order9; echo "error connecting to api.github.com" > "$GH7/view_error"
+refuses9 "PR lookup failed" "Next: fix the cause shown above, then run \"$GATE\" merge --root"
+order9; pr9 '.state="CLOSED"'
+refuses9 "closed PR" "Next: ask the user whether to reopen it"
+order9; pr9 '.author.login="someone-else"'
+refuses9 "foreign PR" "Next: ask the user before touching it"
+order9; : > "$GH7/user"
+refuses9 "unknown gh user" "Next: run gh auth status"
+order9; pr9 '.headRefOid="0123456789abcdef0123456789abcdef01234567"'
+refuses9 "GitHub has another commit" "Next: run \"$GATE\" push --root"
+order9; pr9 '.mergeable="CONFLICTING"'
+refuses9 "conflicts" "Next: run git fetch origin and merge origin/main into feat/merge"
+
+order9; pr9 '.baseRefName="release"'
+refuses9 "retargeted to another base" "Next: ask the user which base is right; gh pr edit 5 --base main"
+
+# 24c. Checks count as green only when at least one ran and all passed
+order9; echo '[{"name":"test","bucket":"fail"},{"name":"lint","bucket":"pass"}]' > "$GH7/checks"
+refuses9 "a failed check" "Next: fix test (procedures/10-pack.md, Step 4)"
+order9; echo '[{"name":"test","bucket":"cancel"}]' > "$GH7/checks"
+refuses9 "a cancelled check" "Next: fix test (procedures/10-pack.md, Step 4)"
+order9; echo '[{"name":"test","bucket":"pending"},{"name":"lint","bucket":"pass"}]' > "$GH7/checks"
+refuses9 "a pending check" "Next: wait for test to finish (gh pr checks 5 --watch)"
+order9; echo '[{"name":"docs","bucket":"skipping"}]' > "$GH7/checks"
+refuses9 "only skipped checks" "Next: wait for the checks to start"
+order9; rm "$GH7/checks"; echo "HTTP 502" > "$GH7/checks_error"
+refuses9 "checks lookup failed" "Next: fix the cause shown above"
+order9; rm "$GH7/checks"; repo9 '.owner.login="some-org"'
+refuses9 "no checks on a repository that is not yours" "Next: wait for the checks to start"
+order9; repo9 '.squashMergeAllowed=false | .mergeCommitAllowed=false | .rebaseMergeAllowed=false'
+refuses9 "no merge method" "Next: ask the user to allow a merge method"
+
+# 24d. Every check met: readies the draft, merges pinned to HEAD, archives and closes the order
+order9
+head9=$(git -C "$REPO9" rev-parse HEAD)
+out=$(merge9); rc=$?
+check "merge exits 0" "0" "$rc"
+check "merge readies the draft, then squash-merges the pinned HEAD" \
+  "[pr][ready][5] [pr][merge][5][--squash][--match-head-commit][$head9][--delete-branch] " "$(gh7_log | tr '\n' ' ')"
+check_contains "merge prints the merged PR" "merge: merged PR 5 by squash (https://github.com/o/r/pull/5)" "$out"
+check "merge closes the order" "no" "$([ -e "$REPO9/.factory" ] && echo yes || echo no)"
+check "the archive records the merge" "1" "$(grep -l '"result": "merged"' "$ARCHIVE9"/*.md | wc -l | tr -d ' ')"
+order9; pr9 '.isDraft=false'; repo9 '.squashMergeAllowed=false'
+merge9 >/dev/null
+check "merge commit is the second choice, and a ready PR is not readied again" \
+  "[pr][merge][5][--merge][--match-head-commit][$head9][--delete-branch]" "$(gh7_log)"
+order9; repo9 '.squashMergeAllowed=false | .mergeCommitAllowed=false'
+merge9 >/dev/null
+check_contains "rebase is the last choice" "[--rebase]" "$(gh7_log)"
+order9; rm "$GH7/checks"
+merge9 >/dev/null; rc=$?
+check "your own repository without workflow files merges without checks" "0" "$rc"
+
+# 24e. A rejected merge shows GitHub's message and keeps the order
+order9; echo reject > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "rejected merge exits 1" "1" "$rc"
+check_contains "rejected merge shows GitHub's message" "Required status check is expected" "$out"
+check_contains "rejected merge names the fix" "Next: fix that, then run \"$GATE\" merge --root" "$out"
+check "rejected merge keeps the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
+
+# 24f. gh can fail after the merge landed (branch cleanup): GitHub's state decides
+order9; echo late_error > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "a merge that landed counts even when gh then fails" "0" "$rc"
+check "a landed merge closes the order" "no" "$([ -e "$REPO9/.factory" ] && echo yes || echo no)"
+
+# 24g. A merge queue: queued without branch deletion, order kept until GitHub has merged it
+order9; echo queue > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "queueing exits 0" "0" "$rc"
+check "the queue retry drops only the branch deletion" "[pr][merge][5][--squash][--match-head-commit][$head9]" "$(gh7_log | tail -1)"
+check_contains "queueing says it is not merged yet" "merge: PR 5 is queued, not merged yet" "$out"
+check_contains "queueing names the next step" "Next: when GitHub has merged it, run \"$GATE\" merge --root" "$out"
+check "queueing is recorded" "queued" "$(jq -r '.merge.result' "$ST9")"
+echo requeue > "$GH7/merge_mode"
+out=$(merge9); rc=$?
+check "merge while still queued is not a rejection" "0" "$rc"
+check_contains "merge while still queued says so" "merge: PR 5 is queued, not merged yet" "$out"
+pr9 '.state="MERGED"'; rm -f "$GH7/log"
+out=$(merge9); rc=$?
+check "merge after the queue finished closes the order" "0 no none" \
+  "$rc $([ -e "$REPO9/.factory" ] && echo yes || echo no) $(gh7_log)"
+
+# 24h. A merged PR does not close an order whose branch has later commits
+order9; pr9 '.state="MERGED" | .headRefOid="0123456789abcdef0123456789abcdef01234567"'
+refuses9 "later commits than the merged PR" "Next: run \"$GATE\" pr --root"
+check "later commits keep the order" "yes" "$([ -f "$ST9" ] && echo yes || echo no)"
+
+# 24i. The hook asks before the gate's own merge when a person has to approve it
+ask9() { HOME="$GH7/home" claude_pre "$T" "$1" | jq -r '.hookSpecificOutput.permissionDecision // "allow"' | grep . || echo allow; }
+run9="\"$GATE\" merge --root \"$REPO9\""
+order9
+check "auto-ship order merges without asking" "allow" "$(ask9 "$run9")"
+check "a merge without a literal --root asks" "ask" "$(ask9 "\"$GATE\" merge")"
+check "a merge does not borrow another command's --root" "ask" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && \"$GATE\" merge")"
+check "a merge with a variable --root asks" "ask" "$(ask9 "\"$GATE\" merge --root \"\$PWD\"")"
+echo '{"auto_ship":false}' > "$GH7/home/.agents/factory.json"
+check "auto_ship off asks" "ask" "$(ask9 "$run9")"
+rm "$GH7/home/.agents/factory.json"
+order9 --mode no-auto-ship
+check "no-auto-ship asks" "ask" "$(ask9 "$run9")"
+order9 --stakes high
+check "high stakes asks" "ask" "$(ask9 "$run9")"
+check "high stakes asks through bash" "ask" "$(ask9 "bash $run9")"
+check "high stakes asks through a variable" "ask" "$(ask9 "G=\"$GATE\"; bash \"\$G\" merge --root \"$REPO9\"")"
+check "high stakes asks in a chain" "ask" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && $run9")"
+check "other gate commands do not ask" "allow" "$(ask9 "\"$GATE\" status --root \"$REPO9\" && git merge-base main HEAD")"
+check "Antigravity force-asks" "force_ask" "$(agy_pre "$T" "$run9" | jq -r .decision)"
+out=$(codex_pre "$T" "$run9" 2>&1); rc=$?
+check "Codex denies, so the user runs it" "2" "$rc"
+check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
 
 echo "---"
 echo "Passed: $pass  Failed: $fail"
