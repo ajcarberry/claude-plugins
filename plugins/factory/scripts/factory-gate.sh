@@ -4,7 +4,7 @@
 set -euo pipefail
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -219,7 +219,7 @@ cmd_init() {
     --argjson tier "$tier" \
     --argjson route "$route" \
     '{
-      version: 1,
+      version: 2,
       id: $id,
       task: $task,
       mode: $mode,
@@ -689,6 +689,78 @@ cmd_repin_inspect() {
   echo "$head"
 }
 
+cmd_push() {
+  require_jq
+  local root_arg="$PWD"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  local root state_file
+  root=$(resolve_root "$root_arg")
+  state_file="$root/.factory/state.json"
+  [ -f "$state_file" ] || refuse "no active work order in $root (push applies a work order's checks)" \
+    "push with git push only if the user asked for it; inside the factory, start a work order first"
+
+  local mode branch cur_branch version push_count max_pushes again
+  mode=$(jq -r '.mode // "full"' "$state_file")
+  branch=$(jq -r '.branch' "$state_file")
+  version=$(jq -r '.version // 1 | tonumber? // 1' "$state_file")
+  push_count=$(jq -r '.push_count // 0' "$state_file")
+  max_pushes=$(jq -r '.max_pushes // 6' "$state_file")
+  cur_branch=$(current_branch_of "$root")
+  again="\"$GATE_SELF\" push --root \"$root\""
+
+  case "$mode" in
+    local-only|plan-only)
+      refuse "mode is $mode (the user asked for nothing to be published)" \
+        "ask the user before publishing; if they agree, start a new order with --mode no-auto-ship" ;;
+  esac
+  [ "$cur_branch" = "$branch" ] || refuse "on branch $cur_branch, but the work order is for $branch (push publishes the order's branch only)" \
+    "git switch $branch, or start a new work order for $cur_branch"
+  check_stamp_fresh "$root" || refuse "the validation stamp does not match this tree (push publishes validated code only)" \
+    "run validation (procedures/08-validate.md), which writes a fresh stamp, then run $again"
+
+  if [ "$version" -ge 2 ]; then
+    local head last_verdict last_head prior max brief_fix
+    head=$(git -C "$root" rev-parse HEAD)
+    last_verdict=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .verdict // ""' "$state_file")
+    last_head=$(jq -r '[.reviews[]? | select(.target == "impl")] | last | .head // ""' "$state_file")
+    prior=$(jq '[.reviews[]? | select(.target == "impl")] | .[0:-1] | map(select(.verdict == "blocked")) | length' "$state_file")
+    max=$(jq -r '.max_review_cycles // 2' "$state_file")
+    brief_fix="run \"$GATE_SELF\" brief --root \"$root\" --target impl, review that commit, then record-review (or record-review --inline for an inline pass)"
+    if [ -z "$last_verdict" ]; then
+      refuse "no implementation review is recorded (push publishes reviewed code only)" "$brief_fix"
+    elif [ "$last_verdict" = "blocked" ] && [ "$prior" -ge "$max" ]; then
+      refuse "the latest impl review is blocked after $prior fix cycles (the budget is $max)" \
+        "stop and escalate to the user with the open blockers (Andon Cord)"
+    elif [ "$last_verdict" != "clean" ]; then
+      refuse "the latest impl review is $last_verdict (push publishes reviewed code only)" \
+        "fix the blockers, validate, then $brief_fix"
+    elif [ "$last_head" != "$head" ]; then
+      refuse "the latest clean impl review covers ${last_head:0:12}, not the current HEAD ${head:0:12} (commits after a review need their own pass)" \
+        "$brief_fix"
+    fi
+  fi
+
+  [ "$push_count" -lt "$max_pushes" ] || refuse "the push budget is used up ($push_count of $max_pushes pushes)" \
+    "stop and escalate to the user (Andon Cord)"
+
+  if ! git -C "$root" push -u origin "$branch" >&2; then
+    refuse "git push failed (the push was not counted)" "fix the cause shown above, then run $again"
+  fi
+  local head_now now tmp="$state_file.tmp.$$"
+  head_now=$(git -C "$root" rev-parse HEAD)
+  now=$(iso_now)
+  jq --arg head "$head_now" --arg now "$now" \
+    '.push_count = ((.push_count // 0) + 1) | .last_pushed = $head | .updated_at = $now' \
+    "$state_file" > "$tmp"
+  mv "$tmp" "$state_file"
+  echo "push: pushed $branch at ${head_now:0:12} to origin ($((push_count + 1)) of $max_pushes pushes)."
+}
+
 parse_cmd_actions() {
   local cwd="$1" cmd="$2"
   python3 -c '
@@ -998,6 +1070,7 @@ case "$SUBCMD" in
   stamp-fail) cmd_stamp_fail "$@" ;;
   brief) cmd_brief "$@" ;;
   record-review) cmd_record_review "$@" ;;
+  push) cmd_push "$@" ;;
   repin-inspect) cmd_repin_inspect "$@" ;;
   check-cmd) cmd_check_cmd "$@" ;;
   session-start) cmd_session_start "$@" ;;

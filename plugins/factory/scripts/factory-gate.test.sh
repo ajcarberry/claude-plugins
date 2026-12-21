@@ -556,6 +556,122 @@ check_contains "ignored bump names the next step" "Next: nothing to do" "$out"
 check "ignored bump leaves the derived count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
 check "advance still moves the cursor" "build" "$(jq -r '.current_step' "$REPO5/.factory/state.json")"
 
+# 19. push: the gate pushes the work order's branch after its checks pass, and counts real pushes
+REPO6="$T/push repo"
+ORIGIN6="$T/push origin.git"
+git init -q --bare "$ORIGIN6"
+git init -q -b main "$REPO6"
+git -C "$REPO6" config user.email "test@example.com"
+git -C "$REPO6" config user.name "Test"
+git -C "$REPO6" remote add origin "$ORIGIN6"
+echo "1" > "$REPO6/x.txt"
+git -C "$REPO6" add x.txt && git -C "$REPO6" commit -q -m "init"
+git -C "$REPO6" push -q origin main
+git -C "$REPO6" checkout -q -b feat/push
+echo "2" >> "$REPO6/x.txt" && git -C "$REPO6" commit -qam "change"
+ST6="$REPO6/.factory/state.json"
+stamp6() { bash "$GATE" stamp-begin --root "$REPO6" >/dev/null && bash "$GATE" stamp-clean --root "$REPO6" >/dev/null; }
+review6() { bash "$GATE" record-review --root "$REPO6" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+push6() { bash "$GATE" push --root "$REPO6" 2>&1; }
+remote6() { git -C "$ORIGIN6" rev-parse --verify -q refs/heads/feat/push || echo none; }
+
+# 19a. Outside a work order push refuses and says what to do instead
+out=$(push6); rc=$?
+check "push without a work order refuses" "1" "$rc"
+check_contains "no-order push names the fix" "Next: push with git push only if the user asked for it" "$out"
+
+# 19b. init writes version 2
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+check "init writes version 2" "2" "$(jq -r '.version' "$ST6")"
+
+# 19c. local-only and plan-only orders refuse to push
+for m in local-only plan-only; do
+  bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 --mode "$m" >/dev/null
+  stamp6; review6 clean
+  out=$(push6); rc=$?
+  check "push refuses in $m mode" "1" "$rc"
+  check_contains "$m refusal names the mode" "mode is $m" "$out"
+  check_contains "$m refusal names the fix" "Next: ask the user before publishing" "$out"
+done
+check "refused pushes reach no remote" "none" "$(remote6)"
+
+# 19d. A different branch than the work order's refuses
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+git -C "$REPO6" checkout -q -b feat/other
+stamp6; review6 clean
+out=$(push6); rc=$?
+check "push on another branch refuses" "1" "$rc"
+check_contains "branch refusal names the fix" "Next: git switch feat/push" "$out"
+git -C "$REPO6" checkout -q feat/push
+git -C "$REPO6" branch -q -D feat/other
+
+# 19e. A stale stamp refuses
+bash "$GATE" stamp-fail --root "$REPO6" >/dev/null
+review6 clean
+out=$(push6); rc=$?
+check "push with a stale stamp refuses" "1" "$rc"
+check_contains "stale-stamp refusal names the fix" "Next: run validation (procedures/08-validate.md)" "$out"
+
+# 19f. No review, a blocked review, or a review of an older commit refuses
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+stamp6
+out=$(push6); rc=$?
+check "push with no recorded review refuses" "1" "$rc"
+check_contains "no-review refusal names brief" "Next: run \"$GATE\" brief --root" "$out"
+check_contains "no-review refusal names record-review" "record-review" "$out"
+review6 blocked
+out=$(push6); rc=$?
+check "push after a blocked review refuses" "1" "$rc"
+check_contains "blocked refusal names the verdict" "latest impl review is blocked" "$out"
+review6 clean
+echo "3" >> "$REPO6/x.txt" && git -C "$REPO6" commit -qam "after review"
+stamp6
+out=$(push6); rc=$?
+check "push after a review of an older commit refuses" "1" "$rc"
+check_contains "older-review refusal names the commit" "not the current HEAD" "$out"
+check_contains "older-review refusal names the fix" "brief --root" "$out"
+
+# 19g. Blocked past the review budget refuses with the Andon line
+review6 blocked; review6 blocked
+out=$(push6); rc=$?
+check "push past the review budget refuses" "1" "$rc"
+check_contains "past-budget refusal is the Andon line" "Next: stop and escalate to the user" "$out"
+
+# 19h. Clean review at HEAD, fresh stamp: push succeeds, is counted and recorded
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+stamp6; review6 clean
+out=$(push6); rc=$?
+check "push with every check met exits 0" "0" "$rc"
+check "push reaches the remote at HEAD" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
+check "push sets the upstream" "origin/feat/push" "$(git -C "$REPO6" rev-parse --abbrev-ref '@{u}')"
+check "push is counted" "1" "$(jq -r '.push_count' "$ST6")"
+check "push records last_pushed" "$(git -C "$REPO6" rev-parse HEAD)" "$(jq -r '.last_pushed' "$ST6")"
+check_contains "push prints a confirmation" "push: pushed" "$out"
+
+# 19i. A failed git push is not counted and names the fix
+git -C "$REPO6" remote set-url origin "$T/no such origin.git"
+echo "4" >> "$REPO6/x.txt" && git -C "$REPO6" commit -qam "more"
+stamp6; review6 clean
+out=$(push6); rc=$?
+check "failed git push exits 1" "1" "$rc"
+check_contains "failed push names the fix" "Next: fix the cause shown above, then run" "$out"
+check "failed push is not counted" "1" "$(jq -r '.push_count' "$ST6")"
+git -C "$REPO6" remote set-url origin "$ORIGIN6"
+
+# 19j. The push budget refuses once reached
+jq '.push_count = .max_pushes' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+out=$(push6); rc=$?
+check "push at the budget refuses" "1" "$rc"
+check_contains "budget refusal names the fix" "Next: stop and escalate to the user" "$out"
+
+# 19k. Orders written before version 2 skip the review check
+bash "$GATE" init --root "$REPO6" --task "Push" --stakes standard --tier 2 >/dev/null
+jq '.version = 1' "$ST6" > "$ST6.tmp" && mv "$ST6.tmp" "$ST6"
+stamp6
+out=$(push6); rc=$?
+check "version 1 order pushes without a recorded review" "0" "$rc"
+check "version 1 push reaches the remote" "$(git -C "$REPO6" rev-parse HEAD)" "$(remote6)"
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]
