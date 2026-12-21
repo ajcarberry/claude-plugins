@@ -952,6 +952,70 @@ gh7_reset
 GH_REPO=other/repo pr7 --title "T" --body-file "$BODY7" >/dev/null
 check "pr ignores GH_REPO" "unset" "$(cat "$GH7/repo_env" 2>/dev/null)"
 
+# 22. brief takes the merge base from origin/<base>, not from a local base branch that is behind it
+REPO8="$T/base repo"
+git clone -q "$ORIGIN7" "$REPO8" 2>/dev/null
+git -C "$REPO8" config user.email "test@example.com"
+git -C "$REPO8" config user.name "Test"
+git -C "$REPO8" checkout -q -B main origin/main
+old8=$(git -C "$REPO8" rev-parse HEAD)
+git -C "$REPO8" checkout -q -b feat/base
+echo "merged" > "$REPO8/merged.txt" && git -C "$REPO8" add merged.txt && git -C "$REPO8" commit -q -m "already merged upstream"
+git -C "$REPO8" push -q origin feat/base:main && git -C "$REPO8" fetch -q origin
+new8=$(git -C "$REPO8" rev-parse HEAD)
+echo "mine" > "$REPO8/mine.txt" && git -C "$REPO8" add mine.txt && git -C "$REPO8" commit -q -m "mine"
+bash "$GATE" init --root "$REPO8" --task "Base" --stakes standard --tier 2 --base main >/dev/null
+brief8() { bash "$GATE" brief --root "$REPO8" --target impl 2>&1; }
+line8() { grep "^$1: " "$REPO8/.factory/inspect-prompt.md"; }
+
+out=$(brief8); rc=$?
+check "brief with a stale local base exits 0" "0" "$rc"
+check "brief takes the merge base from origin" "Merge base: $new8" "$(line8 "Merge base")"
+check "brief names origin's base" "Base: origin/main" "$(line8 Base)"
+check "brief prints no note when origin/<base> exists" "0" "$(printf '%s' "$out" | grep -c 'Note:')"
+
+# 22b. Without origin/<base> brief falls back to the local branch and says so
+git -C "$REPO8" update-ref -d refs/remotes/origin/main
+out=$(brief8); rc=$?
+check "brief without origin/<base> exits 0" "0" "$rc"
+check "brief falls back to the local base" "Merge base: $old8" "$(line8 "Merge base")"
+check "fallback brief names the local base" "Base: main" "$(line8 Base)"
+check_contains "fallback says which branch it used" "Note: origin/main gives no merge base in this clone (missing or shallow), so the review range starts from the local main" "$out"
+check_contains "fallback names the fix" "Next: git fetch origin, then run \"$GATE\" brief --root" "$out"
+
+# 22c. With neither, the merge base is unknown and brief says so
+git -C "$REPO8" branch -q -D main
+out=$(brief8); rc=$?
+check "brief with no base at all exits 0" "0" "$rc"
+check "brief with no base has no merge base" "Merge base: unknown" "$(line8 "Merge base")"
+check_contains "no-base note says so" "Note: neither origin/main nor main gives a merge base in this clone (missing or shallow), so the review range is unknown" "$out"
+check_contains "no-base note names the fix" "Next: git fetch origin, then run \"$GATE\" brief --root" "$out"
+
+# 23. status: a failed lookup is "unknown", never "no PR" or "mine"
+status7() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" status --root "$REPO7" --json 2>/dev/null; }
+field7() { status7 | jq -c ".$1"; }
+gh7_reset
+check "no PR is not foreign" "false" "$(field7 foreign_pr)"
+check "no PR has no lookup error" "null" "$(field7 pr_lookup_error)"
+open_pr7 7 OPEN me
+check "own PR is not foreign" "false" "$(field7 foreign_pr)"
+open_pr7 7 OPEN someone-else
+check "someone else's PR is foreign" "true" "$(field7 foreign_pr)"
+: > "$GH7/user"
+check "a PR with an unknown gh user is unknown" '"unknown"' "$(field7 foreign_pr)"
+check_contains "unknown user names the fix" "gh auth status" "$(field7 pr_lookup_error)"
+gh7_reset; echo "error connecting to api.github.com" > "$GH7/view_error"
+check "a failed PR lookup is unknown" '"unknown"' "$(field7 foreign_pr)"
+check "a failed PR lookup shows gh's message" '"error connecting to api.github.com"' "$(field7 pr_lookup_error)"
+check "a failed PR lookup still prints the rest of status" '"feat/pr"' "$(field7 branch)"
+gh7_reset
+check "a skipped lookup is unknown" '"unknown"' "$(FACTORY_TEST_OFFLINE=1 status7 | jq -c .foreign_pr)"
+GH_REPO=other/repo status7 >/dev/null
+check "status ignores GH_REPO" "unset" "$(cat "$GH7/repo_env")"
+git -C "$REPO7" remote rename origin gone7 && git -C "$REPO7" remote remove gone7
+echo "no git remotes found" > "$GH7/view_error"
+check "a repository with no remote has no PR" "false" "$(field7 foreign_pr)"
+
 echo "---"
 echo "Passed: $pass  Failed: $fail"
 [ "$fail" -eq 0 ]
