@@ -366,6 +366,28 @@ cmd_next() {
   ' "$state_file"
 }
 
+# Prints the current branch's pull request as JSON, or null when there is none. Only gh's own
+# "no pull requests found" (or a repository with no remote) means none: any other failure
+# prints its reason instead and returns 1.
+lookup_branch_pr() {
+  local root="$1" out err_file err
+  if [ -z "$(git -C "$root" remote 2>/dev/null)" ]; then echo null; return 0; fi
+  command -v gh >/dev/null 2>&1 || { echo "gh is not installed"; return 1; }
+  err_file=$(mktemp)
+  # GH_REPO would point gh at another repository than the one at --root.
+  if out=$(cd "$root" && unset GH_REPO && gh pr view --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable 2>"$err_file"); then
+    rm -f "$err_file"
+    printf '%s\n' "$out"
+    return 0
+  fi
+  err=$(cat "$err_file")
+  rm -f "$err_file"
+  case "$err" in
+    *"no pull requests found"*) echo null ;;
+    *) printf '%s\n' "${err:-gh pr view failed}"; return 1 ;;
+  esac
+}
+
 cmd_status() {
   require_jq
   local root_arg="$PWD"
@@ -387,11 +409,19 @@ cmd_status() {
   [ -f "$state_file" ] && has_order="true"
   if check_stamp_fresh "$root"; then stamp_fresh="true"; fi
 
-  local cfg pr_json='null' gh_user=""
+  # pr_error set means the lookup failed, so whose pull request this is stays unknown.
+  local cfg pr_json='null' gh_user="" pr_error=""
   cfg=$(load_config_json "$root")
-  if [ "${FACTORY_TEST_OFFLINE:-0}" != "1" ] && command -v gh >/dev/null 2>&1; then
-    gh_user=$(gh api user --jq '.login' 2>/dev/null || true)
-    pr_json=$(cd "$root" && gh pr view --json number,url,state,isDraft,author,baseRefName,headRefName,headRefOid,mergeable 2>/dev/null || echo "null")
+  if [ "${FACTORY_TEST_OFFLINE:-0}" = "1" ]; then
+    pr_error="lookup skipped (FACTORY_TEST_OFFLINE)"
+  else
+    gh_user=$(gh api user --jq '.login' 2>/dev/null) || gh_user=""
+    if ! pr_json=$(lookup_branch_pr "$root"); then
+      pr_error="$pr_json"
+      pr_json='null'
+    elif [ "$pr_json" != "null" ] && [ -z "$gh_user" ]; then
+      pr_error="could not tell which GitHub user you are; run gh auth status"
+    fi
   fi
 
   local state_json='null' stakes="standard" mode="full" auto_ship_allowed="false"
@@ -414,6 +444,7 @@ cmd_status() {
     --argjson auto_ship_allowed "$auto_ship_allowed" \
     --arg gh_user "$gh_user" \
     --argjson pr "$pr_json" \
+    --arg pr_error "$pr_error" \
     --argjson state "$state_json" \
     --argjson config "$cfg" \
     '{
@@ -429,7 +460,8 @@ cmd_status() {
       auto_ship_allowed: $auto_ship_allowed,
       gh_user: $gh_user,
       pr: $pr,
-      foreign_pr: (if $pr != null and $gh_user != "" then ($pr.author.login != $gh_user) else false end),
+      foreign_pr: (if $pr_error != "" then "unknown" elif $pr != null then ($pr.author.login != $gh_user) else false end),
+      pr_lookup_error: (if $pr_error != "" then $pr_error else null end),
       pr_closed_or_merged: (if $pr != null then ($pr.state == "MERGED" or $pr.state == "CLOSED") else false end),
       state: $state,
       config: $config
@@ -566,8 +598,16 @@ cmd_brief() {
   base=""
   [ -f "$root/.factory/state.json" ] && base=$(jq -r '.base // ""' "$root/.factory/state.json")
   [ -n "$base" ] || base=$(default_branch_for "$root")
-  merge_base=$(git -C "$root" merge-base "$base" HEAD 2>/dev/null \
-    || git -C "$root" merge-base "origin/$base" HEAD 2>/dev/null || echo "unknown")
+  # The local base branch is often behind the remote one, which would widen the review range.
+  local range_note=""
+  if merge_base=$(git -C "$root" merge-base "refs/remotes/origin/$base" HEAD 2>/dev/null); then
+    base="origin/$base"
+  elif merge_base=$(git -C "$root" merge-base "$base" HEAD 2>/dev/null); then
+    range_note="origin/$base gives no merge base in this clone (missing or shallow), so the review range starts from the local $base and may be too wide"
+  else
+    merge_base="unknown"
+    range_note="neither origin/$base nor $base gives a merge base in this clone (missing or shallow), so the review range is unknown"
+  fi
   if [ -f "$file" ]; then
     if grep -qxF "$BRIEF_MARKER" "$file"; then
       context=$(awk -v m="$BRIEF_MARKER" 'found { print } $0 == m { found = 1 }' "$file")
@@ -606,6 +646,9 @@ cmd_brief() {
   } > "$tmp"
   mv "$tmp" "$file"
   echo "brief: wrote $file pinned at $head."
+  if [ -n "$range_note" ] && git -C "$root" remote get-url origin >/dev/null 2>&1; then
+    echo "Note: $range_note. Next: git fetch origin, then run $again." >&2
+  fi
 }
 
 cmd_record_review() {
@@ -840,19 +883,12 @@ cmd_pr() {
 
   command -v gh >/dev/null 2>&1 || refuse "gh is not installed (pr opens the pull request with it)" \
     "ask the user to install gh and run gh auth login, then run $again"
-  # Only gh's own "no pull requests found" means there is none; any other failure stops here.
-  local err_file="$root/.factory/gh-error.$$" pr_json err number="" url=""
-  if ! pr_json=$(cd "$root" && gh pr view --json number,url,state,author 2>"$err_file"); then
-    err=$(cat "$err_file")
-    rm -f "$err_file"
-    case "$err" in
-      *"no pull requests found"*) pr_json='{}' ;;
-      *) echo "$err" >&2
-         refuse "could not look up the branch's pull request (it may exist or belong to someone else)" \
-           "fix the cause shown above, then run $again" ;;
-    esac
+  local pr_json number="" url=""
+  if ! pr_json=$(lookup_branch_pr "$root"); then
+    echo "$pr_json" >&2
+    refuse "could not look up the branch's pull request (it may exist or belong to someone else)" \
+      "fix the cause shown above, then run $again"
   fi
-  rm -f "$err_file"
 
   local done_line
   if [ "$(printf '%s' "$pr_json" | jq -r '.state // ""')" = "OPEN" ]; then

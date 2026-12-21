@@ -6,7 +6,7 @@ Run independent QA on the pinned, validated implementation commit before pushing
 
 1. **Pin the commit:** run `"<gate>" brief --root "<repo>" --target impl` (standalone `/inspect` without `.factory/`: add `--out <file outside the repo>`). It refuses a dirty tree and writes the pin, base, read-only rules and suppression line to `.factory/inspect-prompt.md`.
 2. **Run panel scaled by tier (`references/stakes.md`):**
-   - **Tier 1 (`low`):** Quick inline pass over `git diff <base>...HEAD` against acceptance criteria.
+   - **Tier 1 (`low`):** Quick inline pass over `git diff <base>...HEAD` (the brief's `Base:`) against acceptance criteria.
    - **Tier 2–3 (`standard`):** 1 independent reviewer (different provider via Orca when `multi_provider` is enabled, else fresh-context subagent) inspecting the pinned commit.
    - **Tier 4 (`high`):** 2 parallel independent reviewers (correctness/spec lens + adversarial security/data lens). Use `--worktree new-child --setup skip` if reviewers execute tests; verify SHA and dependencies first.
    - **Consent:** `multi_provider: true` in the owner's factory config is the owner's consent to start the reviewer(s) and arbiter this tier calls for, including when the factory itself runs inside a delegated worker whose harness forbids unrequested helpers. Do not stop to ask. If a different-provider worker cannot be started there, use a fresh-context subagent without asking and record the fallback in provenance.

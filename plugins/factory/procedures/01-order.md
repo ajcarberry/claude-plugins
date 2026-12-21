@@ -6,7 +6,7 @@ Classify Complexity × Stakes, establish a safe feature branch, and initialize t
 
 1. **Inspect live repo state:** Run `"<gate>" status --root "<repo>" --json`.
    - If `pr_closed_or_merged` is `true` on an existing work order: archive and clean `.factory/` (`"<gate>" archive --root "<repo>"` → `"<gate>" clean --root "<repo>"`) instead of resuming finished work.
-   - If an open PR exists and `foreign_pr` is `true`, stop and ask before touching someone else's PR.
+   - If an open PR exists and `foreign_pr` is `true`, stop and ask before touching someone else's PR. If `foreign_pr` is `"unknown"`, the lookup failed: fix what `pr_lookup_error` says and re-run `status`; if you cannot, stop and ask.
    - If an open PR exists, `foreign_pr` is `false`, and `has_work_order` is `true`: resume at `state.current_step` (`pack` for an order the factory already took to pack: PR feedback / CI iteration in `procedures/10-pack.md`).
    - If an active work order exists for this branch with no PR: resume at `state.current_step` (since `advance` moves the cursor to the active unfinished step).
    - **Adopt path** — an open PR exists (with `foreign_pr` `false`) or the branch already carries commits ahead of the base, and `has_work_order` is `false`: the change was built outside the factory. Continue with Steps 2–6 on the existing branch (Step 3 keeps it as-is), run the full tier route against the existing commits (`test-first` proves RED with the existing fix reverted; `build` only closes gaps the checks expose), and let `pack` push and rewrite the existing PR body (or open one if there is no PR yet). Log `adopted: <PR URL or branch>, <base>..HEAD` in `.factory/log.md`.
