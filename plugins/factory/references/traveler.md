@@ -16,7 +16,7 @@
 ## Durability & Compaction
 
 - `state.json` and `log.md` are the source of truth across sessions and compactions.
-- `review_cycles` is derived from `reviews` by `record-review`: each blocked review followed by a later review of the same target is one cycle; the budget applies per target. `ci_cycles`, `push_count` and `flake_reruns` are incremented via `factory-gate.sh advance --bump <counter>`.
+- `review_cycles` is derived from `reviews` by `record-review`: each blocked review followed by a later review of the same target is one cycle; the budget applies per target. `push_count` and `last_pushed` are written by `factory-gate.sh push` on each successful push. `ci_cycles` and `flake_reruns` are incremented via `factory-gate.sh advance --bump <counter>`. Orders with `version` below 2 (written before `push` existed) skip its review check.
 - `stakes_floor` is strictly monotonic (never downgraded).
 - On `/ship`, `factory-gate.sh archive` writes a compact audit summary under `$(git rev-parse --git-common-dir)/factory-archive/` (and `/ship` posts a summary to the PR when available), then `factory-gate.sh clean` removes `.factory/`.
 
