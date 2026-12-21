@@ -20,7 +20,7 @@ One self-contained plugin (`plugins/factory/`) with **8 Active entrypoint skills
 * **`test-first`** authors failing acceptance checks *before* **`build`** writes production code.
 * **`validate`** runs project overrides (`.agents/validation.md` → `.claude/validation.md`) or discovered build/test/lint/E2E checks on a clean tree and writes a **content-addressed tree-hash stamp** (`clean <tree-sha> <head-sha> <branch>`).
 * **`inspect`** runs pinned-commit independent QA (opt-in cross-provider via Orca or fresh-context subagent), with 3rd-provider arbitration on Tier 2–3 disputes.
-* **`pack`** & **`ship`** handle push, PR creation, bounded CI self-heal, PR feedback iteration, and `auto_ship` for `low`/`standard` stakes (`stakes: high` always requires human confirmation at merge).
+* **`pack`** & **`ship`** handle push, PR creation, bounded CI self-heal, PR feedback iteration, and `auto_ship` for `low`/`standard` stakes (`stakes: high` always requires human confirmation at merge). That confirmation is a guard rail for an agent following the procedure, not a security boundary: it covers ordinary uses of the gate's own `merge` command, not a raw `gh pr merge` or a command built to get past it. Protect `main` with branch rules on high-stakes repositories.
 
 ### Entrypoint Skills
 

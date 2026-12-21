@@ -13,7 +13,7 @@ Stress-test the blueprint before a single test or line of production code is wri
      3. Is every `OBJ-N` backed by a concrete, machine-verifiable `Done When` check?
      4. Are scope boundaries and contracts sharp enough for `/test-first` and `/build` without guessing?
 3. **Resolve & converge (bounded <=2 cycles):**
-   - Record each pass once, after any arbitration: `"<gate>" record-review --root "<repo>" --target blueprint --provider "<providers>" --verdict <clean|blocked> --blockers <n>` (standalone runs need no record). The gate counts cycles from these records.
+   - Record each pass once, after any arbitration: `"<gate>" record-review --root "<repo>" --target blueprint --provider "<providers>" --verdict <clean|blocked> --blockers <n> --head <SHA the reviewer named>` (standalone runs need no record). The gate counts cycles from these records.
    - If `blocking` findings survive code verification: revise the blueprint, re-run `brief`, and re-run Redline.
    - When `record-review` prints the Andon line, stop and escalate to the user.
 4. **Advance:** Once Redline passes with 0 unresolved blockers, check `"<gate>" next --root "<repo>"` (or stop cleanly if running standalone `/blueprint` or `plan-only`).
