@@ -18,5 +18,5 @@ Follow the shell rules in `commit-conventions` (Project Overrides) in every comm
 2. **Decide (`decision` — when architectural options compete):** Read and execute [03-decision.md](../../procedures/03-decision.md) to evaluate competing approaches via Set-Based exploration and record an ADR in `docs/decisions/`.
 3. **Author (`blueprint`):** Read and execute [04-blueprint.md](../../procedures/04-blueprint.md) using `specs/TEMPLATE.md` if present, else [templates/blueprint.md](../../templates/blueprint.md). Save to `specs/<slug>.md`.
    - For interactive standalone blueprinting, confirm Problem approval before drafting Proposal if requirements are still open.
-4. **Redline (`redline`):** Read and execute [05-redline.md](../../procedures/05-redline.md) to stress-test the blueprint with an independent review panel (bounded <=2 revision cycles).
+4. **Redline (`redline`):** Read and execute [05-redline.md](../../procedures/05-redline.md) to stress-test the blueprint with an independent review panel.
 5. **Stop cleanly:** Report the blueprint path, stakes tier, objective count, and redline verdict. Do not write tests or production code — hand off to `/factory specs/<slug>.md` when ready to build.

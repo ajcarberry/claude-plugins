@@ -22,17 +22,18 @@ Rules:
 
 ## Routing Matrix (Tiers 1–4)
 
-| Tier | Profile | Planning | Redline | Tests & Build | Validate | Inspect | Ship |
+| Tier | Profile | Planning | Redline (`review-panel.md`) | Tests & Build | Validate | Inspect (`review-panel.md`) | Ship |
 |---|---|---|---|---|---|---|---|
-| **1** | Trivial / `low` | Skip | Skip | Quick observable check, shown failing before the fix (RED per `test-first`) → `build` | Default / override | Inline pass | `auto_ship` (owned repo) |
-| **2** | Scoped / `standard` | Skip (inline Done-When) | Skip | Failing test → `build` | Default / override | 1 independent reviewer | `auto_ship` (owned repo) |
-| **3** | Complex / `standard` | `spike` (if unknowns) → `decision` (if arch fork) → `blueprint` | 1 reviewer | Contract + acceptance tests → `build` | Default / override | 1 independent reviewer | `auto_ship` (owned repo) |
-| **4** | Any / `high` | `spike` → `decision` (if arch fork) → `blueprint` | 2-provider consensus | Contract + E2E tests → `build` | Override + live-surface exercise + backup | 2 parallel providers (isolated) | Human confirmation at `/ship` |
+| **1** | Trivial / `low` | Skip | Skip | Quick observable check, shown failing before the fix (RED per `test-first`) → `build` | Default / override | Yes | `auto_ship` (owned repo) |
+| **2** | Scoped / `standard` | Skip (inline Done-When) | Skip | Failing test → `build` | Default / override | Yes | `auto_ship` (owned repo) |
+| **3** | Complex / `standard` | `spike` (if unknowns) → `decision` (if arch fork) → `blueprint` | Yes | Contract + acceptance tests → `build` | Default / override | Yes | `auto_ship` (owned repo) |
+| **4** | Any / `high` | `spike` → `decision` (if arch fork) → `blueprint` | Yes | Contract + E2E tests → `build` | Override + live-surface exercise + backup | Yes | Human confirmation at `/ship` |
 
 ## Escalation Triggers (Andon Cord)
 
 Pause for the user only when:
 1. A genuine product/business ambiguity has no answer in the codebase or specs.
-2. A circuit breaker trips (3 failed fix attempts on the same root cause, a 3rd rework or CI cycle would be needed (budget is 2 each), push budget exceeded, environment-flake re-run bound reached in `/validate`, or unresolved multi-provider deadlock).
+2. A circuit breaker trips: the 3-strikes rule (`references/root-cause.md`), a 3rd rework or CI cycle would be needed (budget is 2 each), the push budget or the environment-flake re-run bound is used up, or reviewers stay deadlocked (`references/review-panel.md`).
 3. Target repository is a third-party upstream fork not owned by the user/org.
-4. Merging a `stakes: high` PR (always requires human confirmation).
+4. Merging when `auto_ship_allowed` is `false` (always at `stakes: high`).
+5. The procedure step you are on, or a gate refusal, says to stop or ask.

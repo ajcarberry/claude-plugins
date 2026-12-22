@@ -11,12 +11,12 @@ Box and label the validated, inspected commit onto the remote, watch CI, and han
 3. **Mode A — No open PR yet (First Pack):**
    - Verify commits exist ahead of `<base>` (`git log <base>..HEAD --oneline`).
    - Push using Step 2.
-   - Write the PR body to `.factory/pr-body.md` (never heredocs):
+   - Write the PR body to `.factory/pr-body.md` (see `commit-conventions`, Pull Requests):
      - `## Summary` (2–5 bullets from blueprint/log)
      - `## Validation` (exact commands run + results)
-     - `## Inspection` (reviewer provider provenance, blockers fixed, any dismissed blockers verbatim with rebuttal, carried `Nit:` items unless the nit policy is `fix-or-drop` — see `commit-conventions`)
+     - `## Inspection` (reviewer provider provenance, blockers fixed, any dismissed blockers verbatim with rebuttal, and nits as the nit policy says)
    - Open it: `"<gate>" pr --root "<repo>" --title "<title>" --body-file "<repo>/.factory/pr-body.md"`. It decides draft or ready.
-4. **CI Watch & Bounded Self-Heal (<=2 cycles):**
+4. **CI Watch & Bounded Self-Heal:**
    - Wait briefly for checks to register, then inspect `gh pr checks`. Treat empty check rollups on repos with configured workflows as `pending`/`unknown`, never green.
    - On CI failure: read `gh run view --log-failed`, trace root cause (`references/root-cause.md`), increment `ci_cycles` (`"<gate>" advance --root "<repo>" --bump ci_cycles`), fix, commit, **re-run `procedures/08-validate.md` and `procedures/09-inspect.md`**, and push using Step 2. Escalate before weakening tests or modifying CI workflow files (unless verified by an independent reviewer), or when the gate refuses the `ci_cycles` bump.
 5. **Mode B — Open PR Exists (Adopted PR or Re-Entry on Feedback):**
