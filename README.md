@@ -119,7 +119,7 @@ The eight station skills set `disable-model-invocation: true` (Claude Code) and 
 
 * It keeps its state, and it is not held to the new review check.
 * If a review is already out, record it with `--head` and the commit that reviewer was given.
-* If you already pushed or opened a pull request, you will see a `Note:` about it. It does not block anything.
+* If you already opened a pull request, a `Note:` may say the gate did not open it. It does not block anything.
 
 ## Migrating from v1 (`launchpad`, `tpm`, `docs`, `commit`)
 
