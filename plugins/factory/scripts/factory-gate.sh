@@ -1318,13 +1318,12 @@ merge_approval_reason() {
   fi
 }
 
-# TEMPORARY, pending the owner's decision. The hook does not police raw git and gh commands, with this one
-# exception: a raw merge that the hook stopped before it was reduced to the ask above still needs a person.
-# Prints "ask" or "deny" and the reason when command $2, run from directory $1, holds one, or nothing. It does
-# not parse the command: any text that holds a merge counts, whatever is around it, so a mere mention does too.
-# To drop it: delete this function, the raw lines in cmd_check_cmd, and section 24k of the tests.
+# The hook does not police raw git and gh commands, with this one exception: inside a work order a raw merge would
+# skip the gate's merge and its checks. Prints why command $2, run from directory $1, is denied and what to do
+# instead, or nothing. It does not parse the command: any text that holds a merge counts, whatever is around it, so a
+# mere mention does too. With no order in $1 it says nothing, wherever the command goes: the owner accepted that.
 raw_merge_reason() {
-  local root state_file stakes mode bad_config known needs_person="false" flat
+  local root state_file mode merge flat
   # Quotes and backslashes go, line breaks become spaces: every ordinary spelling then looks the same.
   flat=" $(printf '%s' "$2" | LC_ALL=C tr -d "\"'\\\\" | LC_ALL=C tr '\n\t' '  ') "
   local pr_merge='[^[:alnum:]_]gh[[:space:]](.*[[:space:]])?pr[[:space:]]+(-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?[[:space:]]+)*merge[^[:alnum:]_-]'
@@ -1334,47 +1333,39 @@ raw_merge_reason() {
 
   root=$(resolve_root "$1")
   state_file="$root/.factory/state.json"
-  if [ ! -f "$state_file" ]; then
-    known="there is no work order in the hook's directory"
-  else
-    stakes=$(jq -r '.stakes_floor // .stakes // ""' "$state_file" 2>/dev/null) || stakes=""
-    mode=$(jq -r '.mode // "full"' "$state_file" 2>/dev/null) || mode="unknown"
-    bad_config=$(unreadable_config "$root")
-    needs_person="true"
-    if ! check_stamp_fresh "$root"; then
-      echo "deny Factory: this command holds a raw pull request merge, but the validation stamp of the work order here is stale (only validated code is merged). Next: run validation (procedures/08-validate.md), then use the gate's merge command; if the command only mentions a merge, put that text in a file."
-      return 0
-    elif [ -n "$bad_config" ]; then
-      known="$bad_config is unreadable"
-    elif [ "$mode" != "full" ] || ! can_auto_ship "$stakes" "$(load_config_json "$root")"; then
-      known="stakes ${stakes:-unknown}, mode $mode, or auto_ship is off"
-    else
-      known="it may auto-ship"
-      needs_person="false"
-    fi
-    known="the order in the hook's directory: $known"
-  fi
+  [ -f "$state_file" ] || return 0
 
-  # From here on Claude and Antigravity always ask. Codex cannot ask, only deny, so it lets a merge through unless the
-  # order here needs a person, or the command may be aimed at another repository than this one.
-  if [ "$3" = "codex" ] && [ "$needs_person" = "false" ]; then
-    local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE'
-    [[ "$flat" =~ $elsewhere ]] || return 0
-    known="it may be aimed at another repository, so the hook cannot tell whose order applies"
+  merge="$(shell_quote "$GATE_SELF") merge --root $(shell_quote "$root")"
+  mode=$(jq -r '.mode // "full"' "$state_file" 2>/dev/null) || mode=""
+  local by_hand="stop and give the user this command to run in their own terminal:"
+  local why="it skips the checks of the work order here" next="run $merge, which merges only this work order's pull request"
+  local fallback=" If you meant another pull request, or the gate refuses because it is someone else's or because the repository has no checks that could pass, $by_hand (cd $(shell_quote "$root") && gh pr merge <number>)."
+  # A directory, a repository or a URL in the command: it may be for another repository than this one.
+  local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE|/pulls?/'
+  if [[ "$flat" =~ $elsewhere ]]; then
+    why="it may be aimed at another repository, and the gate's merge here merges only this work order's pull request"
+    next="if you meant this order's pull request, run $merge"
+    fallback=" If you meant another repository's, do not run that: use the gate's merge in a checkout of that repository that has its own work order, or $by_hand gh pr merge <number> --repo <owner>/<repo>."
+  elif [ "$mode" = "local-only" ] || [ "$mode" = "plan-only" ]; then
+    why="mode is $mode: the user asked for nothing to be published"
+    next="ask the user before publishing; if they agree, start a new order with --mode no-auto-ship, then run $merge"
+    fallback=""
+  elif ! check_stamp_fresh "$root"; then
+    why="the validation stamp of the work order here is stale, and only validated code is merged"
+    next="run validation (procedures/08-validate.md), then run $merge, which merges only this work order's pull request"
   fi
-  echo "ask Factory: a raw pull request merge needs a person's approval ($known). Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal."
+  echo "Factory: this command holds a raw pull request merge ($why). Next: $next.$fallback If the command only mentions a merge, put that text in a file."
 }
 
-# The hook's verdict on a shell command: allow, or ask before a merge that a person has to approve.
-# push, pr and merge check what they publish themselves. Only the temporary raw merge check can deny.
+# The hook's verdict on a shell command: allow, ask before a gate merge that a person has to approve, or deny a
+# raw merge inside a work order. push, pr and merge check what they publish themselves.
 cmd_check_cmd() {
   require_jq
-  local cwd="$PWD" cmd="" harness="claude"
+  local cwd="$PWD" cmd=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --cwd) cwd="$2"; shift 2 ;;
       --cmd) cmd="$2"; shift 2 ;;
-      --harness) harness="$2"; shift 2 ;;
       *) shift ;;
     esac
   done
@@ -1388,10 +1379,8 @@ cmd_check_cmd() {
   local raw decision=allow
   approval=$(merge_approval_reason "$cmd") || approval="$unread"
   [ -z "$approval" ] || decision=ask
-  raw=$(raw_merge_reason "$cwd" "$cmd" "$harness") || raw="ask $unread"
-  case "$decision $raw" in
-    *" deny "*|"allow ask "*) decision="${raw%% *}"; approval="${raw#* }" ;;
-  esac
+  raw=$(raw_merge_reason "$cwd" "$cmd")
+  [ -z "$raw" ] || { decision=deny; approval="$raw"; }
   jq -n --arg d "$decision" --arg r "$approval" '{decision: $d, reason: $r}'
 }
 

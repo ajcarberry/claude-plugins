@@ -1428,8 +1428,9 @@ bash "$GATE" init --root "$AUTO9" --task "Auto" --stakes standard --tier 2 >/dev
 bash "$GATE" init --root "$HIGH9" --task "High" --stakes high --tier 4 >/dev/null
 hooks9() { HOME="$GH7/home" hooks "$T" "$1"; }
 asks9() { check "asks: $1" "ask force_ask 2" "$(hooks9 "$2")"; }
-# TEMPORARY, with section 24k: decision $3 for raw merge command $4 run from directory $2.
+# For section 24k: decision $3 for raw merge command $4 run from directory $2.
 rawmerge9() { check "raw merge, $1: $4" "$3" "$(HOME="$GH7/home" hooks "$2" "$4")"; }
+denied9() { rawmerge9 "$1" "$2" "exit2 deny 2" "$3"; }
 passes9() { check "does not ask: $1" "allow allow 0" "$(hooks9 "$2")"; }
 rm -f "$GH7/home/.agents/factory.json"
 
@@ -1470,7 +1471,9 @@ asks9 "stakes above the auto_ship cap" "\"$GATE\" merge --root \"$AUTO9\""
 echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
 asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
 bash "$GATE" stamp-begin --root "$AUTO9" >/dev/null && bash "$GATE" stamp-clean --root "$AUTO9" >/dev/null
-rawmerge9 "an unreadable config" "$AUTO9" "ask force_ask 2" "gh pr merge 5"
+denied9 "an unreadable config" "$AUTO9" "gh pr merge 5"
+check_contains "the denial on an unreadable config names the gate's merge, which asks" "Next: run '$GATE' merge --root" \
+  "$(claude_pre "$AUTO9" "gh pr merge 5" 2>&1)"
 rm "$GH7/home/.agents/factory.json"
 jq '.mode = "no-auto-ship"' "$AUTO9/.factory/state.json" > "$T/auto.json" && mv "$T/auto.json" "$AUTO9/.factory/state.json"
 asks9 "no-auto-ship mode" "\"$GATE\" merge --root \"$AUTO9\""
@@ -1479,65 +1482,120 @@ asks9 "an unreadable order" "\"$GATE\" merge --root \"$AUTO9\""
 out=$(codex_pre "$T" "\"$GATE\" merge --root \"$HIGH9\"" 2>&1)
 check_contains "the reason names the next step" "Next: approve it, or have the user run the command in their own terminal" "$out"
 
-# 24k. TEMPORARY, pending the owner's decision: raw merges that a person had to approve before the hook
-# shrink still need one. To drop it, delete this section, rawmerge9, raw_merge_reason and the raw lines in cmd_check_cmd.
+# 24k. Inside a work order a raw merge is denied on every harness, and the message says what to run instead.
+# With no order in the hook's directory it passes: the owner's decision, which includes the way around it below.
 RAW9="$T/raw repo"
 git init -q -b main "$RAW9"
 git -C "$RAW9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
 bash "$GATE" init --root "$RAW9" --task "Raw" --stakes standard --tier 2 >/dev/null
-# A stale stamp here denies on every hook, wherever the command goes, and also next to a gate merge that would ask.
-for c in "gh pr merge 5 --squash" "gh api -X PUT repos/o/r/pulls/5/merge" "cd \"$NO_FACT\" && gh pr merge 5" \
-  "\"$GATE\" merge --root \"$HIGH9\"; gh pr merge 5"; do
-  rawmerge9 "stale stamp" "$RAW9" "exit2 deny 2" "$c"
+RAW9_ROOT=$(git -C "$RAW9" rev-parse --show-toplevel)
+RAW9_MERGE="'$GATE' merge --root '$RAW9_ROOT'"
+# The denial of command $1 in $RAW9 (default: a plain merge), checked to be one line and the same on every harness.
+denial9() {
+  local cmd="${1:-gh pr merge 5}" reason
+  reason=$(claude_pre "$RAW9" "$cmd" 2>&1)
+  [ "$(printf '%s\n' "$reason" | wc -l | tr -d ' ')" = "1" ] || reason="NOT ONE LINE: $reason"
+  [ "$reason" = "$(codex_pre "$RAW9" "$cmd" 2>&1)" ] || reason="CODEX DIFFERS: $reason"
+  [ "$reason" = "$(agy_pre "$RAW9" "$cmd" | jq -r .reason)" ] || reason="ANTIGRAVITY DIFFERS: $reason"
+  printf '%s' "$reason"
+}
+mode9() { jq --arg m "$1" '.mode = $m' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"; }
+MIXED9="\"$GATE\" merge --root \"$HIGH9\"; gh pr merge 5"
+BY_HAND9="stop and give the user this command to run in their own terminal: (cd '$RAW9_ROOT' && gh pr merge <number>)"
+
+for c in "gh pr merge 5 --squash" "gh api -X PUT repos/o/r/pulls/5/merge" "cd \"$NO_FACT\" && gh pr merge 5" "$MIXED9"; do
+  denied9 "stale stamp" "$RAW9" "$c"
 done
 rawmerge9 "not a merge, stale stamp" "$RAW9" "allow allow 0" "gh pr view 5 && git push"
-out=$(claude_pre "$RAW9" "gh pr merge 5" 2>&1)
-check_contains "the stale-stamp denial names the fix" "Next: run validation (procedures/08-validate.md), then use the gate's merge command; if the command only mentions a merge, put that text in a file." "$out"
-check_not_contains "the stale-stamp denial never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
-check_contains "Antigravity gets the same reason" "Next: run validation (procedures/08-validate.md)" "$(agy_pre "$RAW9" "gh pr merge 5" | jq -r .reason)"
+out=$(denial9)
+check_contains "the stale-stamp denial says why" "Factory: this command holds a raw pull request merge (the validation stamp of the work order here is stale, and only validated code is merged). Next: " "$out"
+check_contains "the stale-stamp denial names both steps" "Next: run validation (procedures/08-validate.md), then run $RAW9_MERGE, which merges only this work order's pull request. " "$out"
+check_contains "the stale-stamp denial names the way out when the gate cannot merge it" "$BY_HAND9" "$out"
+check_not_contains "a denial never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
 bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
 bash "$GATE" stamp-begin --root "$HIGH9" >/dev/null && bash "$GATE" stamp-clean --root "$HIGH9" >/dev/null
-# Claude and Antigravity ask before every raw merge. Codex cannot ask, so it denies only when the order here needs a person.
-rawmerge9 "an order that may auto-ship" "$RAW9" "ask force_ask 0" "gh pr merge 5 --squash"
-rawmerge9 "high stakes" "$HIGH9" "ask force_ask 2" "gh pr merge 5 --squash"
+
+denied9 "an order that may auto-ship" "$RAW9" "gh pr merge 5 --squash"
+mkdir "$RAW9/sub"
+denied9 "a subdirectory of the order's repository" "$RAW9/sub" "gh pr merge 5"
+denied9 "a gate merge that would ask, then a raw one" "$HIGH9" "$MIXED9"
+rawmerge9 "no work order, a gate merge that asks, then a raw one" "$NO_FACT" "ask force_ask 2" "$MIXED9"
 for c in '{"auto_ship":false}' '{"auto_ship_max_stakes":"low"}'; do
   echo "$c" > "$GH7/home/.agents/factory.json"
-  rawmerge9 "config $c" "$RAW9" "ask force_ask 2" "gh pr merge 5"
+  denied9 "config $c" "$RAW9" "gh pr merge 5"
 done
 rm "$GH7/home/.agents/factory.json"
 while IFS= read -r c; do
-  rawmerge9 "no work order" "$NO_FACT" "ask force_ask 0" "$c"
-  rawmerge9 "high stakes" "$HIGH9" "ask force_ask 2" "$c"
+  rawmerge9 "no work order" "$NO_FACT" "allow allow 0" "$c"
+  denied9 "high stakes" "$HIGH9" "$c"
 done < <(printf '%s\n' 'gh pr merge' '"gh" pr '"'merge'"' 5' '/usr/local/bin/gh pr merge 5' 'GH_TOKEN="a b" gh pr merge 5' \
   'yes | gh pr merge 5' 'git push&&gh pr merge 5' 'for n in 1 2; do gh pr merge $n; done' 'out=$(gh pr merge 5 2>&1)' \
   'gh pr merge 5 --subject "fix: a; b | c"' 'gh api -X PUT repos/o/r/pulls/5/merge' 'gh api "repos/o/r/pulls/$N/merge" --method PUT' \
   'gh api -X PUT -f commit_title="fix: a; b" repos/o/r/pulls/5/merge' 'gh api -X PUT -f commit_title="a | b" repos/o/r/pulls/5/merge' \
   'gh api -X PUT -f commit_title="a & b" repos/o/r/pulls/5/merge')
-rawmerge9 "a line break in a value" "$HIGH9" "ask force_ask 2" "$(printf 'gh api -X PUT -f commit_message="line1\nline2" repos/o/r/pulls/5/merge')"
-rawmerge9 "a continued line" "$HIGH9" "ask force_ask 2" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
-for m in no-auto-ship local-only plan-only; do
-  jq --arg m "$m" '.mode = $m' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"
-  rawmerge9 "mode $m" "$RAW9" "ask force_ask 2" "gh pr merge 5"
+denied9 "a line break in a value" "$HIGH9" "$(printf 'gh api -X PUT -f commit_message="line1\nline2" repos/o/r/pulls/5/merge')"
+denied9 "a continued line" "$HIGH9" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
+
+out=$(denial9)
+check_contains "the denial says why" "Factory: this command holds a raw pull request merge (it skips the checks of the work order here). Next: " "$out"
+check_contains "the denial names the gate's merge" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$out"
+check_contains "the denial says when the gate cannot merge it, and what to do then" \
+  "If you meant another pull request, or the gate refuses because it is someone else's or because the repository has no checks that could pass, $BY_HAND9" "$out"
+check_contains "the denial covers a mere mention" "If the command only mentions a merge, put that text in a file." "$out"
+for m in local-only plan-only; do
+  mode9 "$m"
+  denied9 "mode $m" "$RAW9" "gh pr merge 5"
+  check_contains "the denial in $m mode sends the agent to the user first" \
+    "(mode is $m: the user asked for nothing to be published). Next: ask the user before publishing; if they agree, start a new order with --mode no-auto-ship, then run $RAW9_MERGE." "$(denial9)"
 done
-jq '.mode = "full"' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"
-# The hook reads no paths. When the command may be aimed at another repository, Codex denies.
+mode9 no-auto-ship
+denied9 "mode no-auto-ship" "$RAW9" "gh pr merge 5"
+check_contains "the denial in no-auto-ship mode names the gate's merge" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$(denial9)"
+mode9 full
+
+# The hook reads no paths. A command that may be aimed at another repository gets a message that covers both readings.
 while IFS= read -r c; do
-  rawmerge9 "maybe another repository" "$RAW9" "ask force_ask 2" "$c"
+  denied9 "maybe another repository" "$RAW9" "$c"
+  rawmerge9 "no work order, maybe another repository" "$NO_FACT" "allow allow 0" "$c"
 done < <(printf '%s\n' "cd \"$HIGH9\" && gh pr merge 5" "cd $T/\"high repo\" && gh pr merge 5" "cd \"$RAW9\"/../\"high repo\" && gh pr merge 5" \
   "cd .. && cd 'high repo' && gh pr merge 5" "cd ../high\\ repo; gh pr merge 5" 'cd "$DIR" && gh pr merge 5' "(cd \"$HIGH9\"; gh pr merge 5)" \
   "pushd \"$HIGH9\" && gh pr merge 5" 'gh -R o/r pr merge 5' 'gh pr -R o/r merge 5' 'gh pr merge 5 -Ro/r' 'gh pr merge 5 -sR o/r' \
   'gh pr merge 5 --repo=o/r' 'GH_REPO=o/r gh pr merge 5' "GIT_DIR=\"$HIGH9/.git\" gh pr merge 5" 'GIT_WORK_TREE=/x gh pr merge 5' 'git -C /x fetch; gh pr merge 5')
-# A mention may ask; commands that hold no merge do not.
-rawmerge9 "only a mention" "$RAW9" "ask force_ask 0" 'git commit -m "docs: explain gh pr merge"'
+for c in 'gh api -X PUT repos/o/r/pulls/5/merge' 'gh pr merge https://github.com/o/r/pull/5 --squash' 'cd /x && gh pr merge 5'; do
+  check_contains "a command that names its repository or directory gets that message: $c" "(it may be aimed at another repository, " "$(denial9 "$c")"
+done
+out=$(denial9 "gh pr merge 5 -R o/r")
+check_contains "the denial says the gate's merge here may be the wrong one" \
+  "(it may be aimed at another repository, and the gate's merge here merges only this work order's pull request)" "$out"
+check_contains "it names the command for this order's pull request" "Next: if you meant this order's pull request, run $RAW9_MERGE. " "$out"
+check_contains "it says what to do for another repository" \
+  "If you meant another repository's, do not run that: use the gate's merge in a checkout of that repository that has its own work order, or stop and give the user this command to run in their own terminal: gh pr merge <number> --repo <owner>/<repo>." "$out"
+
+# A mention is denied too; commands that hold no merge are not.
+denied9 "only a mention" "$RAW9" 'git commit -m "docs: explain gh pr merge"'
 for c in 'gh pr view 5 --json mergeable' 'gh pr list --search merge' 'gh api repos/o/r/pulls/5' 'git merge main' 'gh pr view 5 && git merge main' "cd \"$HIGH9\" && gh pr checks 5"; do
   rawmerge9 "not a merge" "$HIGH9" "allow allow 0" "$c"
 done
-out=$(claude_pre "$HIGH9" "gh pr merge 5" | jq -r '.hookSpecificOutput.permissionDecisionReason')
-check_contains "the raw merge ask says what it knows of the order here" "(the order in the hook's directory: stakes high, mode full, or auto_ship is off)" "$out"
-check_contains "the raw merge ask names the next step" "Next: use the gate's merge command for a work order; otherwise approve it, or have the owner run it in their own terminal." "$out"
-out=$(codex_pre "$RAW9" "cd /x && gh pr merge 5" 2>&1)
-check_contains "the Codex denial says why" "it may be aimed at another repository, so the hook cannot tell whose order applies" "$out"
-check_contains "the Codex denial names who runs it" "have the owner run it in their own terminal" "$out"
+echo '{broken' > "$RAW9/.factory/state.json"
+denied9 "an unreadable order" "$RAW9" "gh pr merge 5"
+check_contains "the denial on an unreadable order names the gate's merge, which names the repair" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$(denial9)"
+
+# An agent that does what the denial says ends with the gate's merge: that command passes every hook, though the
+# gate runs a raw merge inside it, and it merges the pull request and closes the order.
+order9
+next9=$(claude_pre "$REPO9" "gh pr merge 5 --squash" 2>&1 | sed -n "s/.*Next: run \('.*' merge --root '[^']*'\), which merges .*/\1/p")
+check "the command in the denial passes every hook" "allow allow 0" "$(HOME="$GH7/home" hooks "$REPO9" "${next9:-none}")"
+out=$(HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash -c "${next9:-false}" 2>&1); rc=$?
+check "the command in the denial merges and closes the order" "0 closed" "$rc $([ -e "$REPO9/.factory" ] && echo open || echo closed)"
+check_contains "the merge it made is the gate's" "[pr][merge][5][--squash][--match-head-commit]" "$(gh7_log)"
+
+# The printed command names the order's own root, whatever characters its path holds.
+ODD9="$T/odd \$HOME \"q\" it's \`x\` repo"
+git init -q -b main "$ODD9"
+git -C "$ODD9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
+bash "$GATE" init --root "$ODD9" --task "Odd" --mode local-only >/dev/null
+next9=$(claude_pre "$ODD9" "gh pr merge 5" 2>&1 | sed -n 's/.*, then run \(.*\)\. If the command only.*/\1/p')
+check_contains "the command in the denial finds an order at an odd path" "Factory: mode is local-only" "$(bash -c "${next9:-false}" 2>&1)"
 
 # 24j. GIT_DIR and GIT_WORK_TREE cannot point a gate command at another repository than --root
 got=$(GIT_DIR="$HIGH9/.git" GIT_WORK_TREE="$HIGH9" FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO9" --json | jq -r .root)

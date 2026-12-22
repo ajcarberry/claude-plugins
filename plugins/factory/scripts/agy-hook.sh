@@ -27,7 +27,7 @@ if [ -z "$CMD" ]; then
   exit 0
 fi
 
-RES=$("$GATE" check-cmd --cwd "$CWD" --cmd "$CMD" --harness agy)
+RES=$("$GATE" check-cmd --cwd "$CWD" --cmd "$CMD")
 DECISION=$(printf '%s' "$RES" | jq -r '.decision')
 REASON=$(printf '%s' "$RES" | jq -r '.reason')
 
