@@ -22,7 +22,7 @@ fi
 CMD=$(printf '%s' "$INPUT" | jq -r '.tool_input.command // empty')
 [ -n "$CMD" ] || exit 0
 
-RES=$("$GATE" check-cmd --cwd "$CWD" --cmd "$CMD" --harness codex)
+RES=$("$GATE" check-cmd --cwd "$CWD" --cmd "$CMD")
 DECISION=$(printf '%s' "$RES" | jq -r '.decision')
 REASON=$(printf '%s' "$RES" | jq -r '.reason')
 
