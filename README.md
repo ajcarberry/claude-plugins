@@ -104,6 +104,23 @@ The eight station skills set `disable-model-invocation: true` (Claude Code) and 
 * **Antigravity:** does not honour either flag and has no explicit-only setting, so an agent there can start a station skill without being asked. The no-self-start guard does not hold on Antigravity; this gap is tracked in issue #7. Name the skill (`/factory <task>`) to make sure it is used.
 * **Claude Code subagents:** Claude Code refuses these skills inside a subagent, even when named. Run the work order in the delegating session or a top-level worker. If you explicitly want a subagent to run one, tell it to take `installPath` for `factory@factory` from `claude plugin list --json` and follow the End-to-End Execution Loop in `<installPath>/skills/factory/SKILL.md`.
 
+## Upgrading from 2.1.0 to 3.0.0
+
+**What changes:**
+
+* **The gate now pushes, opens the pull request, and merges.** Use `factory-gate.sh push`, `pr`, and `merge`; the stations already do. Each checks the work order first, and a refusal ends with a `Next:` step that says what to do.
+* **Raw `git push` and `gh pr create` are no longer blocked.** In 2.1.0 a hook denied them in a work order when the validation stamp was stale. Now the gate only notes them afterwards. If you relied on that block, protect the branch on GitHub.
+* **The raw merge prompt stays, and is broader.** See [What the Gate Does Not Do](#what-the-gate-does-not-do) for when it asks or denies.
+* **Reviews are tied to a commit.** `brief` writes the reviewer's instructions. In a work order, `record-review` needs `--head <SHA the reviewer named>`, or `--inline` for a pass you did yourself. For new orders, the gate's `push`, `pr`, and `merge` refuse without a clean review of the current commit.
+* **Limits are enforced.** `advance` refuses a third CI fix cycle or flake re-run. `init` refuses to replace an existing work order.
+* **For scripts that read `status --json`:** `foreign_pr` can now be `"unknown"` when the lookup fails, with the reason in `pr_lookup_error`. `--bump review_cycles` is ignored. `repin-inspect` still works for one release; use `brief --target impl`.
+
+**If a work order is in progress:** update, start a new session, and run `/factory` to resume it. Do not run `init` again.
+
+* It keeps its state, and it is not held to the new review check.
+* If a review is already out, record it with `--head` and the commit that reviewer was given.
+* If you have an open pull request, a `Note:` may say the gate did not open it. It does not block anything.
+
 ## Migrating from v1 (`launchpad`, `tpm`, `docs`, `commit`)
 
 The previous four-plugin layout (`personal-cc-plugins`) has been consolidated into the single `factory` plugin (retiring product/OSS `tpm` commands `feedback`, `triage`, `roadmap`, and `comms`). Before enabling `factory`:
