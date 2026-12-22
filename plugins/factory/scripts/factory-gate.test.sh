@@ -1472,7 +1472,7 @@ echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
 asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
 bash "$GATE" stamp-begin --root "$AUTO9" >/dev/null && bash "$GATE" stamp-clean --root "$AUTO9" >/dev/null
 denied9 "an unreadable config" "$AUTO9" "gh pr merge 5"
-check_contains "the denial on an unreadable config names the gate's merge, which asks" "Next: run \"$GATE\" merge --root" \
+check_contains "the denial on an unreadable config names the gate's merge, which asks" "Next: run '$GATE' merge --root" \
   "$(claude_pre "$AUTO9" "gh pr merge 5" 2>&1)"
 rm "$GH7/home/.agents/factory.json"
 jq '.mode = "no-auto-ship"' "$AUTO9/.factory/state.json" > "$T/auto.json" && mv "$T/auto.json" "$AUTO9/.factory/state.json"
@@ -1489,7 +1489,7 @@ git init -q -b main "$RAW9"
 git -C "$RAW9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
 bash "$GATE" init --root "$RAW9" --task "Raw" --stakes standard --tier 2 >/dev/null
 RAW9_ROOT=$(git -C "$RAW9" rev-parse --show-toplevel)
-RAW9_MERGE="\"$GATE\" merge --root \"$RAW9_ROOT\""
+RAW9_MERGE="'$GATE' merge --root '$RAW9_ROOT'"
 # The denial of command $1 in $RAW9 (default: a plain merge), checked to be one line and the same on every harness.
 denial9() {
   local cmd="${1:-gh pr merge 5}" reason
@@ -1501,7 +1501,7 @@ denial9() {
 }
 mode9() { jq --arg m "$1" '.mode = $m' "$RAW9/.factory/state.json" > "$T/raw.json" && mv "$T/raw.json" "$RAW9/.factory/state.json"; }
 MIXED9="\"$GATE\" merge --root \"$HIGH9\"; gh pr merge 5"
-BY_HAND9="stop and give the user this command to run in their own terminal: (cd \"$RAW9_ROOT\" && gh pr merge <number>)"
+BY_HAND9="stop and give the user this command to run in their own terminal: (cd '$RAW9_ROOT' && gh pr merge <number>)"
 
 for c in "gh pr merge 5 --squash" "gh api -X PUT repos/o/r/pulls/5/merge" "cd \"$NO_FACT\" && gh pr merge 5" "$MIXED9"; do
   denied9 "stale stamp" "$RAW9" "$c"
@@ -1509,7 +1509,7 @@ done
 rawmerge9 "not a merge, stale stamp" "$RAW9" "allow allow 0" "gh pr view 5 && git push"
 out=$(denial9)
 check_contains "the stale-stamp denial says why" "Factory: this command holds a raw pull request merge (the validation stamp of the work order here is stale, and only validated code is merged). Next: " "$out"
-check_contains "the stale-stamp denial names both steps" "Next: run validation (procedures/08-validate.md), then run $RAW9_MERGE. " "$out"
+check_contains "the stale-stamp denial names both steps" "Next: run validation (procedures/08-validate.md), then run $RAW9_MERGE, which merges only this work order's pull request. " "$out"
 check_contains "the stale-stamp denial names the way out when the gate cannot merge it" "$BY_HAND9" "$out"
 check_not_contains "a denial never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
 bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
@@ -1538,9 +1538,9 @@ denied9 "a continued line" "$HIGH9" "$(printf 'git fetch\ngh pr \\\n  merge 5')"
 
 out=$(denial9)
 check_contains "the denial says why" "Factory: this command holds a raw pull request merge (it skips the checks of the work order here). Next: " "$out"
-check_contains "the denial names the gate's merge" "Next: run $RAW9_MERGE. " "$out"
+check_contains "the denial names the gate's merge" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$out"
 check_contains "the denial says when the gate cannot merge it, and what to do then" \
-  "If the gate refuses because the pull request is someone else's, or because the repository has no checks that could pass, $BY_HAND9" "$out"
+  "If you meant another pull request, or the gate refuses because it is someone else's or because the repository has no checks that could pass, $BY_HAND9" "$out"
 check_contains "the denial covers a mere mention" "If the command only mentions a merge, put that text in a file." "$out"
 for m in local-only plan-only; do
   mode9 "$m"
@@ -1550,7 +1550,7 @@ for m in local-only plan-only; do
 done
 mode9 no-auto-ship
 denied9 "mode no-auto-ship" "$RAW9" "gh pr merge 5"
-check_contains "the denial in no-auto-ship mode names the gate's merge" "Next: run $RAW9_MERGE. " "$(denial9)"
+check_contains "the denial in no-auto-ship mode names the gate's merge" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$(denial9)"
 mode9 full
 
 # The hook reads no paths. A command that may be aimed at another repository gets a message that covers both readings.
@@ -1561,6 +1561,9 @@ done < <(printf '%s\n' "cd \"$HIGH9\" && gh pr merge 5" "cd $T/\"high repo\" && 
   "cd .. && cd 'high repo' && gh pr merge 5" "cd ../high\\ repo; gh pr merge 5" 'cd "$DIR" && gh pr merge 5' "(cd \"$HIGH9\"; gh pr merge 5)" \
   "pushd \"$HIGH9\" && gh pr merge 5" 'gh -R o/r pr merge 5' 'gh pr -R o/r merge 5' 'gh pr merge 5 -Ro/r' 'gh pr merge 5 -sR o/r' \
   'gh pr merge 5 --repo=o/r' 'GH_REPO=o/r gh pr merge 5' "GIT_DIR=\"$HIGH9/.git\" gh pr merge 5" 'GIT_WORK_TREE=/x gh pr merge 5' 'git -C /x fetch; gh pr merge 5')
+for c in 'gh api -X PUT repos/o/r/pulls/5/merge' 'gh pr merge https://github.com/o/r/pull/5 --squash' 'cd /x && gh pr merge 5'; do
+  check_contains "a command that names its repository or directory gets that message: $c" "(it may be aimed at another repository, " "$(denial9 "$c")"
+done
 out=$(denial9 "gh pr merge 5 -R o/r")
 check_contains "the denial says the gate's merge here may be the wrong one" \
   "(it may be aimed at another repository, and the gate's merge here merges only this work order's pull request)" "$out"
@@ -1575,16 +1578,24 @@ for c in 'gh pr view 5 --json mergeable' 'gh pr list --search merge' 'gh api rep
 done
 echo '{broken' > "$RAW9/.factory/state.json"
 denied9 "an unreadable order" "$RAW9" "gh pr merge 5"
-check_contains "the denial on an unreadable order names the gate's merge, which names the repair" "Next: run $RAW9_MERGE. " "$(denial9)"
+check_contains "the denial on an unreadable order names the gate's merge, which names the repair" "Next: run $RAW9_MERGE, which merges only this work order's pull request. " "$(denial9)"
 
 # An agent that does what the denial says ends with the gate's merge: that command passes every hook, though the
 # gate runs a raw merge inside it, and it merges the pull request and closes the order.
 order9
-next9=$(claude_pre "$REPO9" "gh pr merge 5 --squash" 2>&1 | sed -n 's/.*Next: run \(".*" merge --root "[^"]*"\)\. .*/\1/p')
+next9=$(claude_pre "$REPO9" "gh pr merge 5 --squash" 2>&1 | sed -n "s/.*Next: run \('.*' merge --root '[^']*'\), which merges .*/\1/p")
 check "the command in the denial passes every hook" "allow allow 0" "$(HOME="$GH7/home" hooks "$REPO9" "${next9:-none}")"
 out=$(HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash -c "${next9:-false}" 2>&1); rc=$?
 check "the command in the denial merges and closes the order" "0 closed" "$rc $([ -e "$REPO9/.factory" ] && echo open || echo closed)"
 check_contains "the merge it made is the gate's" "[pr][merge][5][--squash][--match-head-commit]" "$(gh7_log)"
+
+# The printed command names the order's own root, whatever characters its path holds.
+ODD9="$T/odd \$HOME \"q\" it's \`x\` repo"
+git init -q -b main "$ODD9"
+git -C "$ODD9" -c user.email=t@example.com -c user.name=T commit -q --allow-empty -m init
+bash "$GATE" init --root "$ODD9" --task "Odd" --mode local-only >/dev/null
+next9=$(claude_pre "$ODD9" "gh pr merge 5" 2>&1 | sed -n 's/.*, then run \(.*\)\. If the command only.*/\1/p')
+check_contains "the command in the denial finds an order at an odd path" "Factory: mode is local-only" "$(bash -c "${next9:-false}" 2>&1)"
 
 # 24j. GIT_DIR and GIT_WORK_TREE cannot point a gate command at another repository than --root
 got=$(GIT_DIR="$HIGH9/.git" GIT_WORK_TREE="$HIGH9" FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO9" --json | jq -r .root)

@@ -1335,12 +1335,13 @@ raw_merge_reason() {
   state_file="$root/.factory/state.json"
   [ -f "$state_file" ] || return 0
 
-  merge="\"$GATE_SELF\" merge --root \"$root\""
+  merge="$(shell_quote "$GATE_SELF") merge --root $(shell_quote "$root")"
   mode=$(jq -r '.mode // "full"' "$state_file" 2>/dev/null) || mode=""
   local by_hand="stop and give the user this command to run in their own terminal:"
-  local why="it skips the checks of the work order here" next="run $merge"
-  local fallback=" If the gate refuses because the pull request is someone else's, or because the repository has no checks that could pass, $by_hand (cd \"$root\" && gh pr merge <number>)."
-  local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE'
+  local why="it skips the checks of the work order here" next="run $merge, which merges only this work order's pull request"
+  local fallback=" If you meant another pull request, or the gate refuses because it is someone else's or because the repository has no checks that could pass, $by_hand (cd $(shell_quote "$root") && gh pr merge <number>)."
+  # A directory, a repository or a URL in the command: it may be for another repository than this one.
+  local elsewhere='[^[:alnum:]_-](cd|pushd)[[:space:]]|[[:space:]]-[[:alpha:]]*[CR]|--repo|GH_REPO|GIT_DIR|GIT_WORK_TREE|/pulls?/'
   if [[ "$flat" =~ $elsewhere ]]; then
     why="it may be aimed at another repository, and the gate's merge here merges only this work order's pull request"
     next="if you meant this order's pull request, run $merge"
@@ -1351,7 +1352,7 @@ raw_merge_reason() {
     fallback=""
   elif ! check_stamp_fresh "$root"; then
     why="the validation stamp of the work order here is stale, and only validated code is merged"
-    next="run validation (procedures/08-validate.md), then run $merge"
+    next="run validation (procedures/08-validate.md), then run $merge, which merges only this work order's pull request"
   fi
   echo "Factory: this command holds a raw pull request merge ($why). Next: $next.$fallback If the command only mentions a merge, put that text in a file."
 }
