@@ -111,7 +111,7 @@ The eight station skills set `disable-model-invocation: true` (Claude Code) and 
 * **The gate now pushes, opens the pull request, and merges.** Use `factory-gate.sh push`, `pr`, and `merge`; the stations already do. Each checks the work order first, and a refusal ends with a `Next:` step that says what to do.
 * **Raw `git push` and `gh pr create` are no longer blocked.** In 2.1.0 a hook denied them in a work order when the validation stamp was stale. Now the gate only notes them afterwards. If you relied on that block, protect the branch on GitHub.
 * **The raw merge prompt stays, and is broader.** See [What the Gate Does Not Do](#what-the-gate-does-not-do) for when it asks or denies.
-* **Reviews are tied to a commit.** `brief` writes the reviewer's instructions. In a work order, `record-review` needs `--head <SHA the reviewer named>`, or `--inline` for a pass you did yourself. New orders cannot push, open a pull request, or merge without a clean review of the current commit.
+* **Reviews are tied to a commit.** `brief` writes the reviewer's instructions. In a work order, `record-review` needs `--head <SHA the reviewer named>`, or `--inline` for a pass you did yourself. For new orders, the gate's `push`, `pr`, and `merge` refuse without a clean review of the current commit.
 * **Limits are enforced.** `advance` refuses a third CI fix cycle or flake re-run. `init` refuses to replace an existing work order.
 * **For scripts that read `status --json`:** `foreign_pr` can now be `"unknown"` when the lookup fails, with the reason in `pr_lookup_error`. `--bump review_cycles` is ignored. `repin-inspect` still works for one release; use `brief --target impl`.
 
