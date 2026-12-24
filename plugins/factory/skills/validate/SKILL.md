@@ -15,7 +15,7 @@ Follow the shell rules in `commit-conventions` (Project Overrides) in every comm
 
 ## Workflow
 
-Read and execute [08-validate.md](../../procedures/08-validate.md) through Step 5, then **STOP** and report:
+Read and execute [08-validate.md](../../procedures/08-validate.md) through Step 4, then **STOP** and report:
 - Which definition ran (project override path or discovered defaults)
 - Every command executed with fresh exit status and concise output summary
 - Whether the tree-hash validation stamp was written clean (`HEAD` SHA + branch) or left unstamped due to failures

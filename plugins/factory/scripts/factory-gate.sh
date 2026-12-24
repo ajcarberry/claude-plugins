@@ -6,7 +6,7 @@ set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|pr|merge|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|push|pr|merge|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -573,30 +573,105 @@ cmd_status() {
     }'
 }
 
-cmd_stamp_begin() {
-  local root_arg="$PWD"
+# True when shell command $1 is not empty and its exit code cannot hide a failure inside it: with pipefail, only "&&" and "|" may join
+# commands. After ";", "||", "&" or a line break, a failed part can still end in exit 0.
+exit_code_is_honest() {
+  local bare
+  [[ "$1" == *[![:space:]]* ]] || return 1
+  bare=$(printf '%s' "$1" | tr '\n' ';' | LC_ALL=C sed -E "s/\\\\.//g; s/'[^']*'//g; s/\"[^\"]*\"//g; s/[<>]&|&>//g; s/&&//g")
+  case "$bare" in *";"*|*"||"*|*"&"*) return 1 ;; esac
+}
+
+# Runs the checks itself and writes the clean stamp only when every one of them exits 0 on an unchanged tree. The checks
+# are remembered for the branch, so a later call runs all of them again: leaving one out takes an explicit --drop.
+cmd_validate() {
+  require_jq
+  local root_arg="$PWD" add='[]' drop='[]' parallel="false" bad="" unknown_arg=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
-      *) shift ;;
+      --check)
+        exit_code_is_honest "$2" || bad=$(shell_quote "$2")
+        add=$(jq -c --arg c "$2" '. + [$c]' <<< "$add"); shift 2 ;;
+      --drop) drop=$(jq -c --arg c "$2" '. + [$c]' <<< "$drop"); shift 2 ;;
+      --parallel) parallel="true"; shift ;;
+      *) unknown_arg="${unknown_arg:-$1}"; shift ;;
     esac
   done
-  local root dirty tree head branch
+  local root dir again branch snapshot list checks unknown
   root=$(resolve_root "$root_arg")
-  # Retire any prior clean stamp immediately so a failed rerun cannot leave stale green behind.
-  rm -f "$root/.factory/validation-stamp" "$root/.factory/validation-pending"
-  dirty=$(git -C "$root" status --porcelain 2>/dev/null || echo "err")
-  if [ -n "$dirty" ]; then
-    echo "stamp-begin: working tree is not clean — commit or stash changes before validating." >&2
-    exit 1
-  fi
-  tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
-  head=$(git -C "$root" rev-parse HEAD)
-  branch=$(current_branch_of "$root")
+  dir="$root/.factory"
+  again="\"$GATE_SELF\" validate --root \"$root\""
   ensure_exclude "$root"
-  mkdir -p "$root/.factory"
-  printf '%s %s %s %s\n' "$tree" "$head" "$branch" "$(iso_now)" > "$root/.factory/validation-pending"
-  echo "stamp-begin: snapshot taken for tree $tree on $branch."
+  mkdir -p "$dir"
+  # Retired first, so that nothing below can leave an older green stamp behind.
+  rm -f "$dir/validation-stamp"
+  [ -z "$unknown_arg" ] || refuse "unknown argument $(shell_quote "$unknown_arg")" "run $again --check '<command>', with the whole command in one pair of quotes"
+  [ -z "$bad" ] || refuse "the check $bad is empty or joins commands with ;, ||, & or a line break (a failed part could still exit 0)" \
+    "give each command its own --check (--parallel runs them at the same time), join them with &&, or put them in a script that exits non-zero on any failure"
+  [ -z "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ] || \
+    refuse "the working tree is not clean (the stamp is for a commit)" "commit or discard the changes, then run $again"
+  branch=$(current_branch_of "$root")
+  snapshot="$(git -C "$root" rev-parse 'HEAD^{tree}' HEAD | tr '\n' ' ')$branch"
+
+  # Two runs at once would each see only their own checks, so neither may write a stamp.
+  local pending="$dir/validation-pending" owner
+  if ! (set -C; echo "$$ $snapshot" > "$pending") 2>/dev/null; then
+    read -r owner _ < "$pending" || owner=""
+    rm -f "$pending"
+    if [ -n "$owner" ] && kill -0 "$owner" 2>/dev/null; then
+      refuse "another validation of $root is still running (neither run can write a stamp now)" \
+        "wait for it to end, then give every check to one command: $again --parallel --check '<command>' --check '<command>'"
+    fi
+    echo "$$ $snapshot" > "$pending"
+  fi
+
+  list="$dir/checks.json"
+  checks=$(jq -c --arg b "$branch" 'if .branch == $b then .checks else [] end' "$list" 2>/dev/null) || checks='[]'
+  unknown=$(jq -r --argjson have "${checks:-[]}" '. - $have | .[]' <<< "$drop")
+  checks=$(jq -c --argjson add "$add" --argjson drop "$drop" 'reduce (. - $drop + $add)[] as $c ([]; if index([$c]) then . else . + [$c] end)' <<< "${checks:-[]}")
+  jq -n --arg b "$branch" --argjson c "$checks" '{branch: $b, checks: $c}' > "$list"
+  if [ -n "$unknown" ] || [ "$checks" = "[]" ]; then
+    rm -f "$pending"
+    [ -z "$unknown" ] || refuse "there is no check $(shell_quote "$unknown") to drop (the checks are listed in $list)" "copy its exact text from there"
+    refuse "no check was given (validation needs at least one command that can fail)" "run $again --check '<command>'"
+  fi
+
+  local count i cmd rc failed="" pids=""
+  count=$(jq 'length' <<< "$checks")
+  rm -rf "$dir/validation-logs"
+  mkdir "$dir/validation-logs"
+  run_check() {
+    (cd "$root" && exec bash -o pipefail -c "$(jq -r ".[$1]" <<< "$checks")") > "$dir/validation-logs/$1.log" 2>&1 < /dev/null
+  }
+  if [ "$parallel" = "true" ]; then
+    for ((i = 0; i < count; i++)); do run_check "$i" & pids="$pids $!"; done
+  fi
+  # shellcheck disable=SC2086 # one word per process
+  set -- $pids
+  for ((i = 0; i < count; i++)); do
+    rc=0
+    if [ "$parallel" = "true" ]; then wait "$1" || rc=$?; shift; else run_check "$i" || rc=$?; fi
+    cmd=$(jq -r ".[$i]" <<< "$checks")
+    echo "== $cmd"
+    tail -n 40 "$dir/validation-logs/$i.log"
+    echo "== exit $rc (full output: $dir/validation-logs/$i.log)"
+    [ "$rc" -eq 0 ] || failed="$failed${failed:+, }$(shell_quote "$cmd")"
+  done
+
+  local started
+  started=$(cat "$pending" 2>/dev/null) || started=""
+  [ "$started" = "$$ $snapshot" ] || refuse "another validation of $root started during this one (neither run can write a stamp)" "run $again, which runs all $count checks again"
+  rm -f "$pending"
+  [ -z "$failed" ] || refuse "no stamp was written, because these checks failed: $failed" \
+    "find out why (procedures/08-validate.md, Step 4), then run $again, which runs all $count checks again; --drop '<check>' removes one that is wrong or not needed"
+  if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ] \
+    || [ "$snapshot" != "$(git -C "$root" rev-parse 'HEAD^{tree}' HEAD | tr '\n' ' ')$(current_branch_of "$root")" ]; then
+    refuse "the tree, HEAD or branch changed during validation (the checks may have seen something else)" "commit or discard the changes, then run $again"
+  fi
+  printf 'clean %s %s\n' "$snapshot" "$(iso_now)" > "$dir/validation-stamp.tmp.$$"
+  mv "$dir/validation-stamp.tmp.$$" "$dir/validation-stamp"
+  echo "validate: all $count checks passed; clean stamp written for $snapshot."
 }
 
 cmd_stamp_fail() {
@@ -610,44 +685,6 @@ cmd_stamp_fail() {
   local root
   root=$(resolve_root "$root_arg")
   rm -f "$root/.factory/validation-stamp" "$root/.factory/validation-pending"
-}
-
-cmd_stamp_clean() {
-  local root_arg="$PWD"
-  while [ $# -gt 0 ]; do
-    case "$1" in
-      --root) root_arg="$2"; shift 2 ;;
-      *) shift ;;
-    esac
-  done
-  local root pending dirty cur_tree cur_head cur_branch p_tree p_head p_branch _pts
-  root=$(resolve_root "$root_arg")
-  pending="$root/.factory/validation-pending"
-  if [ ! -f "$pending" ]; then
-    echo "stamp-clean: missing validation-pending snapshot — run stamp-begin first." >&2
-    exit 1
-  fi
-  dirty=$(git -C "$root" status --porcelain 2>/dev/null || echo "err")
-  if [ -n "$dirty" ]; then
-    rm -f "$pending"
-    echo "stamp-clean: working tree changed during validation — re-run validation on a clean tree." >&2
-    exit 1
-  fi
-  cur_tree=$(git -C "$root" rev-parse 'HEAD^{tree}')
-  cur_head=$(git -C "$root" rev-parse HEAD)
-  cur_branch=$(current_branch_of "$root")
-  read -r p_tree p_head p_branch _pts < "$pending"
-  if [ "$cur_tree" != "$p_tree" ] || [ "$cur_head" != "$p_head" ] || [ "$cur_branch" != "$p_branch" ]; then
-    rm -f "$pending"
-    echo "stamp-clean: HEAD/tree/branch changed during validation — re-run validation." >&2
-    exit 1
-  fi
-  local stamp="$root/.factory/validation-stamp"
-  local tmp="$stamp.tmp.$$"
-  printf 'clean %s %s %s %s\n' "$cur_tree" "$cur_head" "$cur_branch" "$(iso_now)" > "$tmp"
-  mv "$tmp" "$stamp"
-  rm -f "$pending"
-  echo "stamp-clean: clean stamp written for tree $cur_tree on $cur_branch."
 }
 
 brief_file_for() {
@@ -1275,7 +1312,7 @@ merge_approval_reason() {
   local word='(^|[^A-Za-z0-9_./-])merge([^A-Za-z0-9_./-]|$)'
   local redir='([[:space:]]*[0-9&]*[<>]+&?[[:space:]]*[^[:space:]<>]+)*'
   local script='(factory-gate\.sh|[$][^[:space:]]*|[$][(][^)]*[)][^[:space:]]*|`[^`]*`[^[:space:]]*)'
-  local others='init|set-stakes|advance|next|status|stamp-begin|stamp-clean|stamp-fail|brief|record-review|push|pr|repin-inspect|check-cmd|session-start|archive|clean'
+  local others='init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|push|pr|repin-inspect|check-cmd|session-start|archive|clean'
   local git_merge='(^|[[:space:];&|(])git([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+merge([[:space:];&|)]|$)'
   # Without quotes and line breaks, every ordinary spelling looks the same. Then drop plain git
   # merges and the gate's other commands, whose arguments may well say "merge".
@@ -1551,8 +1588,9 @@ case "$SUBCMD" in
   advance) cmd_advance "$@" ;;
   next) cmd_next "$@" ;;
   status) cmd_status "$@" ;;
-  stamp-begin) cmd_stamp_begin "$@" ;;
-  stamp-clean) cmd_stamp_clean "$@" ;;
+  validate) cmd_validate "$@" ;;
+  stamp-begin|stamp-clean) refuse "$SUBCMD is gone (it took the agent's word that the checks passed)" \
+    "run \"$GATE_SELF\" validate --root '<repo>' --check '<command>', which runs the checks and writes the stamp" ;;
   stamp-fail) cmd_stamp_fail "$@" ;;
   brief) cmd_brief "$@" ;;
   record-review) cmd_record_review "$@" ;;
