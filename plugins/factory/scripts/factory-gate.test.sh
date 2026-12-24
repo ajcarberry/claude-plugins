@@ -98,6 +98,13 @@ hooks() {
   echo "${claude:-allow} $(jq -r '.decision' "$T/agy.out") $(cat "$T/codex.out")"
 }
 stamp() { bash "$GATE" validate --root "$1" --check true >/dev/null; }
+# Writes a valid file of one blocker named $1 (default: a new name each time) and prints its path.
+findings() {
+  echo x >> "$T/points"
+  jq -n --arg p "${1:-point $(wc -l < "$T/points" | tr -d ' ')}" \
+    '[{point: $p, where: "a.txt:1", failure: "wrong total", trigger: "an empty cart", cause: "the new branch skips it", uncovered: "no test has an empty cart"}]' > "$T/findings.json"
+  echo "$T/findings.json"
+}
 fresh() { FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$1" --json | jq -r '.stamp_fresh'; }
 
 # 1. Init creates .factory/state.json and excludes .factory/ via info/exclude
@@ -143,6 +150,11 @@ check "process env FACTORY_SKIP_GATE=1 (set by a person) skips it" "0" "$?"
 
 # 5. validate runs the checks itself: only a run in which all of them exit 0 on an unchanged tree leaves a stamp
 val() { bash "$GATE" validate --root "$REPO2" "$@" 2>&1; }
+rethink2() { # <about> <next> [more args...]
+  local about="$1" next="$2"; shift 2
+  bash "$GATE" rethink --root "$REPO2" --about "$about" --need 'is the input valid' --assumes 'one process, which is wrong' --direct 'ask the database' --next "$next" "$@" 2>&1
+}
+user2() { bash "$GATE" rethink --root "$REPO2" --about "$1" --next "$2" --user "$3" 2>&1; }
 unstamped() { # <description> <text the refusal must contain> <validate args...>
   local desc="$1" needle="$2" out rc; shift 2
   out=$(val "$@"); rc=$?
@@ -155,12 +167,14 @@ git -C "$REPO2" checkout -- a.txt
 unstamped "no check at all" "no check was given"
 
 # 5a. The old mistake: checks and stamp in one shell chain, and one part fails
-val --check true --check 'test -f missing.txt' --check 'echo last' >/dev/null; val >/dev/null
+val --check true --check 'test -f missing.txt' --check 'echo last' >/dev/null
 check "a failed check in the middle of a chain leaves no stamp" "false" "$(fresh "$REPO2")"
 unstamped "the failed check is left out of the next call" "failed: 'test -f missing.txt'" --check true
+user2 'test -f missing.txt' drop 'yes, drop it' >/dev/null
 unstamped "the failed check is hidden behind a pipe" "failed: 'false | cat'" --drop 'test -f missing.txt' --check 'false | cat'
 unstamped "a dropped check that was never given" "no check 'nope' to drop" --drop nope
-val --drop 'false | cat' >/dev/null
+unstamped "a check dropped without the user, after one failure" "an agent does not remove a check on its own" --drop 'false | cat'
+user2 'false | cat' drop 'drop it' >/dev/null; val --drop 'false | cat' >/dev/null
 check "dropping the wrong check lets the others stamp" "0 true" "$? $(fresh "$REPO2")"
 for c in '' ' ' 'false; true' 'false || true' 'false & wait' $'false\ntrue' 'false && true; true'; do
   unstamped "a check whose exit code can hide a failure: $c" "joins commands" --check "$c"
@@ -204,7 +218,75 @@ val --check true >/dev/null
 check "a branch has its own checks" "0 true" "$? $(fresh "$REPO2")"
 git -C "$REPO2" checkout -q feat/std
 unstamped "a failed check left out after a detour to another branch" "failed: 'false'" --check true
+unstamped "a third try after a detour" "has failed twice in a row"
 rm -f "$REPO2/.factory/checks.json"
+
+# 5e. The old mistake: trying again and again to pass a check that cannot pass. The third try needs answers first
+val --check true --check false >/dev/null
+unstamped "a second failed try still runs" "failed: 'false'"
+unstamped "a third try" "has failed twice in a row"
+unstamped "dropping it unanswered" "has failed twice in a row" --drop false
+check "the refused try ran nothing" "2" "$(jq '.["feat/std"].failed["false"]' "$REPO2/.factory/checks.json")"
+for q in need assumes direct; do
+  set -- --need a --assumes b --direct c --next fix
+  out=$(bash "$GATE" rethink --root "$REPO2" --about false "$@" "--$q" ' ' 2>&1); rc=$?
+  check "an empty answer to '$q' is refused" "1 Factory: an answer is missing" "$rc ${out%% (*}"
+done
+out=$(rethink2 false drop); rc=$?
+check "an agent that drops on its own is refused" "1" "$rc"
+check_contains "and told that the user decides" "only the user decides that" "$out"
+check "the refusal leaves no record" "no" "$([ -f "$REPO2/.factory/rethinks.json" ] && grep -q '"false"' "$REPO2/.factory/rethinks.json" && echo yes || echo no)"
+rethink2 false fix >/dev/null
+check_contains "the answers are in the log" "rethink false: fix. We need to know: is the input valid; the check assumes: one process, which is wrong; most direct: ask the database" "$(cat "$REPO2/.factory/log.md")"
+unstamped "the answered third try runs" "failed: 'false'"
+unstamped "a fourth try needs answers again" "has failed twice in a row"
+
+# 5g. Asking holds this check only: the others run, but nothing is stamped until the user's words are recorded
+check_contains "a question without a recommendation is refused" "--recommend" "$(rethink2 false ask)"
+rethink2 false ask --recommend 'drop it' >/dev/null
+out=$(val --check 'echo other-check-ran')
+check_contains "the other checks still run" "other-check-ran" "$out"
+check_not_contains "the check that waits does not" "== false" "$out"
+unstamped "a check waits for the user" "waits for an answer: 'false'"
+unstamped "a check that waits is dropped" "an agent does not remove a check on its own" --drop false
+unstamped "a new failure next to the one that waits" "failed: 'test -f other'" --check 'test -f other'
+user2 'test -f other' drop 'ok' >/dev/null; val --drop 'test -f other' >/dev/null
+check_contains "the agent cannot end the wait itself" "waits for the user" "$(rethink2 false fix)"
+check_contains "nor by proposing something else" "waits for the user" "$(rethink2 false replace --with true --proof x)"
+check_contains "the user's words cannot be empty" "in their words" "$(user2 false drop ' ')"
+user2 false fix 'keep it and try once more' >/dev/null
+unstamped "the user keeps it, so it cannot be dropped" "an agent does not remove a check on its own" --drop false
+unstamped "and it runs again" "failed: 'false'"
+user2 false drop 'fine, drop it' >/dev/null
+val --drop false >/dev/null
+check "with the user's words the check goes and the rest stamps" "0 true" "$? $(fresh "$REPO2")"
+check_contains "the user's words are in the log" "the user said: fine, drop it" "$(cat "$REPO2/.factory/log.md")"
+
+# 5h. A replacement needs proof and the independent reviewer; until then the old check stays
+val --check 'test -f flag' >/dev/null
+for miss in "--with true" "--proof seen"; do
+  # shellcheck disable=SC2086 # two words
+  check_contains "a replacement with only '$miss' is refused" "a replacement needs proof" "$(rethink2 'test -f flag' replace $miss)"
+done
+check_contains "a replacement whose exit code can hide a failure is refused" "joins commands" "$(rethink2 'test -f flag' replace --with 'false; true' --proof seen)"
+rethink2 'test -f flag' replace --with 'test ! -f flag' --proof 'failed with the flag, passes without' >/dev/null
+unstamped "an unconfirmed replacement" "waits for an answer: 'test -f flag'"
+unstamped "the old check dropped before the reviewer confirmed" "an agent does not remove a check on its own" --drop 'test -f flag'
+confirm2() { bash "$GATE" record-review --root "$REPO2" --provider codex --verdict clean --confirms "$1" "${@:2}" 2>&1; }
+check_contains "an inline pass does not confirm" "independent reviewer" "$(confirm2 'test -f flag' --inline)"
+bash "$GATE" brief --root "$REPO2" --target impl >/dev/null
+check_contains "the brief hands the proposal to the reviewer" "failed with the flag, passes without" "$(cat "$REPO2/.factory/inspect-prompt.md")"
+HEAD2=$(git -C "$REPO2" rev-parse HEAD)
+check_contains "confirming something nobody proposed is refused" "no replacement" "$(confirm2 'nope' --head "$HEAD2")"
+confirm2 'test -f flag' --head "$HEAD2" >/dev/null
+val --drop 'test -f flag' >/dev/null
+check "a confirmed replacement takes the old check's place" "0 true true" "$? $(fresh "$REPO2") $(jq -c '.["feat/std"].checks | index(["test ! -f flag"]) != null' "$REPO2/.factory/checks.json")"
+
+printf 'test -f "%s"\n' "$T/now" > "$T/flaky.sh"
+val --check "bash '$T/flaky.sh'" >/dev/null; touch "$T/now"; val >/dev/null; rm "$T/now"
+unstamped "a pass in between starts the count again" "failed: 'bash"
+touch "$T/now"; val >/dev/null
+check "one failure after a pass does not ask" "0 true" "$? $(fresh "$REPO2")"
 
 # 5d. The commands that took the agent's word are gone and name the new one
 for c in stamp-begin stamp-clean; do
@@ -419,10 +501,10 @@ bash "$GATE" set-stakes --root "$REPO4" --stakes high >/dev/null
 bash "$GATE" archive --root "$REPO4" >/dev/null && bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
 check "a new order does not inherit the last one's stakes floor" "standard" "$(jq -r '.stakes_floor' "$REPO4/.factory/state.json")"
-for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --findings "$(findings)" >/dev/null 2>&1; done
 bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0 >/dev/null
 check "second cycle ended clean keeps budgets_ok true" "true" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
-for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --blockers 1 >/dev/null 2>&1; done
+for _ in 1 2; do bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict blocked --findings "$(findings)" >/dev/null 2>&1; done
 check "a third review cycle trips budgets_ok" "false" "$(bash "$GATE" next --root "$REPO4" | jq -r '.budgets_ok')"
 bash "$GATE" clean --root "$REPO4"
 bash "$GATE" init --root "$REPO4" --task "Budget" --stakes standard --tier 2 --mode no-auto-ship >/dev/null
@@ -581,7 +663,7 @@ check_contains "no-brief refusal names --inline" "--inline" "$out"
 # 18i. Review cycles are derived per target from recorded reviews
 bash "$GATE" clean --root "$REPO5"
 bash "$GATE" init --root "$REPO5" --task "Cycles" --stakes standard --tier 4 >/dev/null
-rr() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --blockers 1 "$@"; }
+rr() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --findings "$(findings)" "$@"; }
 rr --target blueprint --verdict blocked >/dev/null
 rr --target blueprint --verdict clean >/dev/null
 rr --target impl --verdict blocked >/dev/null 2>&1
@@ -609,6 +691,90 @@ check_contains "ignored bump names the next step" "Next: nothing to do" "$out"
 check "ignored bump leaves the derived count" "2" "$(jq -r '.review_cycles' "$REPO5/.factory/state.json")"
 check "advance still moves the cursor" "build" "$(jq -r '.current_step' "$REPO5/.factory/state.json")"
 
+# 18k. A block names a real failure in full, or it is a note
+bash "$GATE" clean --root "$REPO5"; bash "$GATE" init --root "$REPO5" --task "Blocks" --stakes standard --tier 2 >/dev/null
+count5() { jq '.reviews | length' "$REPO5/.factory/state.json"; }
+block5() { bash "$GATE" record-review --root "$REPO5" --inline --provider codex --verdict blocked "$@" 2>&1; }
+out=$(block5 --blockers 1); rc=$?
+check "a block without findings is refused" "1 0" "$rc $(count5)"
+for key in point where failure trigger cause uncovered; do
+  jq --arg k "$key" '.[0][$k] = " "' "$(findings)" > "$T/gap.json"
+  out=$(block5 --findings "$T/gap.json"); rc=$?
+  check "a block without '$key' is refused" "1 0" "$rc $(count5)"
+  check_contains "the refusal names '$key' and what to do" "blocker 1 has no $key" "$out"
+done
+for bad in '[]' '{}' '["x"]' 'not json'; do
+  echo "$bad" > "$T/gap.json"
+  block5 --findings "$T/gap.json" >/dev/null
+  check "findings '$bad' do not support a block" "1 0" "$? $(count5)"
+done
+check_contains "the refusal says what becomes of a note" "is a note, so take it out" "$out"
+# A security hole that is hard to trigger still blocks: the field asks for a trigger, not for a likely one.
+jq '.[0].trigger = "two logins within the same millisecond"' "$(findings "session fixation")" > "$T/rare.json"
+block5 --findings "$T/rare.json" >/dev/null
+check "a hard to trigger hole still blocks" "0 blocked 1" "$? $(jq -r '.reviews[-1] | "\(.verdict) \(.blockers)"' "$REPO5/.factory/state.json")"
+
+# 18l. The old mistake: round after round on one point. After the second block, no review until its need is answered
+brief5() { bash "$GATE" brief --root "$REPO5" --target impl 2>&1; }
+block5 --findings "$(findings "id compare")" >/dev/null
+check_contains "after one block on a point the next brief is written" "brief: wrote" "$(brief5)"
+check_contains "the brief hands the point's name to the next reviewer" "  - id compare" "$(cat "$REPO5/.factory/inspect-prompt.md")"
+block5 --findings "$(findings "id compare")" >/dev/null
+out=$(brief5); rc=$?
+check "after the second block on it, no third review" "1" "$rc"
+check_contains "the refusal asks first what we need to know" "rethink --root \"$(git -C "$REPO5" rev-parse --show-toplevel)\" --about 'id compare' --need" "$out"
+bash "$GATE" record-review --root "$REPO5" --inline --provider codex --verdict clean >/dev/null 2>&1
+check "nor can an inline pass skip the question" "1 3" "$? $(count5)"
+bash "$GATE" brief --root "$REPO5" --target blueprint >/dev/null 2>&1
+check "a blueprint review is not held up by it" "0" "$?"
+rethink5() { bash "$GATE" rethink --root "$REPO5" --about "id compare" --need "same job" --assumes "ids can differ" --direct "the hash" --next "$@" 2>&1; }
+rethink5 ask --recommend "leave it as it is" >/dev/null
+check_contains "asking holds only that point: the next review goes on" "brief: wrote" "$(brief5)"
+check_contains "the reviewer sees what waits" "  - id compare (ask, waits for an answer. We need to know: same job" "$(cat "$REPO5/.factory/inspect-prompt.md")"
+before=$(count5); out=$(block5 --findings "$(findings "id compare")"); rc=$?
+check "a point that waits for the user is not blocked again" "1 $before" "$rc $(count5)"
+check_contains "the refusal says what to do with the finding" "take it out" "$out"
+block5 --findings "$(findings "another failure")" >/dev/null
+check "another point still blocks" "0 $((before + 1))" "$? $(count5)"
+bash "$GATE" record-review --root "$REPO5" --inline --provider codex --verdict clean >/dev/null
+bash "$GATE" validate --root "$REPO5" --check true >/dev/null
+out=$(bash "$GATE" push --root "$REPO5" 2>&1); rc=$?
+check "nothing is published while it waits" "1" "$rc"
+check_contains "and the refusal names it" "'id compare' waits for an answer" "$out"
+bash "$GATE" rethink --root "$REPO5" --about "id compare" --next fix --user "repair it" >/dev/null
+out=$(bash "$GATE" push --root "$REPO5" 2>&1); rc=$?
+check_contains "the clean review from before the user's fix does not publish it" "no review since it was decided to fix 'id compare'" "$rc $out"
+bash "$GATE" record-review --root "$REPO5" --inline --provider codex --verdict clean >/dev/null
+check_not_contains "a review after it does" "no review since" "$(bash "$GATE" push --root "$REPO5" 2>&1)"
+rethink5 replace --with "the hash" --proof "fails on another job" >/dev/null
+block5 --findings "$(findings "id compare")" >/dev/null
+check "the reviewer may still block a replacement that waits" "0" "$?"
+bash "$GATE" record-review --root "$REPO5" --inline --provider codex --verdict clean >/dev/null
+bash "$GATE" rethink --root "$REPO5" --about "id compare" --next drop --user "leave it" >/dev/null
+check_not_contains "with the user's words it no longer holds the push" "waits for an answer" "$(bash "$GATE" push --root "$REPO5" 2>&1)"
+brief5 >/dev/null
+check_contains "the reviewer sees the user's words" "  - id compare (drop, the user said: leave it" "$(cat "$REPO5/.factory/inspect-prompt.md")"
+block5 --findings "$(findings "id compare")" >/dev/null; brief5 >/dev/null
+check "a further block on it asks again" "1" "$?"
+
+# 18n. The brief names test files that lose lines, also when the agent went around the gate
+mkdir -p "$REPO5/test"; printf 'one\ntwo\n' > "$REPO5/test/total.test.js"; echo x > "$REPO5/test/added.test.js"
+git -C "$REPO5" add test && git -C "$REPO5" commit -q -m "tests on the base"
+git -C "$REPO5" branch -f main HEAD
+rethink5 fix >/dev/null; brief5 >/dev/null
+check_not_contains "no test lost lines yet" "lose lines" "$(cat "$REPO5/.factory/inspect-prompt.md")"
+echo one > "$REPO5/test/total.test.js"; echo y >> "$REPO5/test/added.test.js"; echo z > "$REPO5/latest.txt"
+git -C "$REPO5" add . && git -C "$REPO5" commit -q -m "drop an assertion"
+brief5 >/dev/null
+check "only the test file that lost a line is named" "test/total.test.js" "$(sed -n '/lose lines/,/^- /p' "$REPO5/.factory/inspect-prompt.md" | sed -n 's/^  - //p')"
+check_contains "the reviewer blocks a removal on the builder's word" "removed, skipped or weakened on the builder's word" "$(cat "$REPO5/.factory/inspect-prompt.md")"
+
+# 18m. The brief carries the rule for blocking
+brief5 >/dev/null
+brief=$(cat "$REPO5/.factory/inspect-prompt.md")
+check_contains "the brief limits blocks to real failures of this change" "Block only on a real failure that this change causes or makes worse" "$brief"
+check_contains "the brief keeps security holes blocking" "any security hole it opens or widens, however hard to trigger" "$brief"
+
 # 19. push: the gate pushes the work order's branch after its checks pass, and counts real pushes
 REPO6="$T/push repo"
 ORIGIN6="$T/push origin.git"
@@ -624,7 +790,7 @@ git -C "$REPO6" checkout -q -b feat/push
 echo "2" >> "$REPO6/x.txt" && git -C "$REPO6" commit -qam "change"
 ST6="$REPO6/.factory/state.json"
 stamp6() { stamp "$REPO6"; }
-review6() { bash "$GATE" record-review --root "$REPO6" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+review6() { bash "$GATE" record-review --root "$REPO6" --target impl --inline --provider codex --findings "$(findings)" --verdict "$1" >/dev/null 2>&1; }
 push6() { bash "$GATE" push --root "$REPO6" 2>&1; }
 remote6() { git -C "$ORIGIN6" rev-parse --verify -q refs/heads/feat/push || echo none; }
 
@@ -947,7 +1113,7 @@ gh7_log() { cat "$GH7/log" 2>/dev/null || echo none; }
 pr7() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" pr --root "$REPO7" "$@" 2>&1; }
 init7() { bash "$GATE" clean --root "$REPO7"; bash "$GATE" init --root "$REPO7" --task "PR" --base main --tier 2 "$@" >/dev/null; }
 stamp7() { stamp "$REPO7"; }
-review7() { bash "$GATE" record-review --root "$REPO7" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+review7() { bash "$GATE" record-review --root "$REPO7" --target impl --inline --provider codex --findings "$(findings)" --verdict "$1" >/dev/null 2>&1; }
 ready7() { stamp7; review7 clean; bash "$GATE" push --root "$REPO7" >/dev/null 2>&1; }
 # Runs pr, expecting a refusal whose Next: contains $2 and that writes nothing to GitHub.
 refuses7() {
@@ -1027,6 +1193,15 @@ check_contains "pr prints the updated PR" "pr: updated PR 7 (https://github.com/
 rm -f "$GH7/log"
 pr7 --title "New" --body-file "$BODY7" >/dev/null
 check "update applies a given title" "[pr][edit][7][--body-file][$BODY7][--title][New]" "$(gh7_log)"
+
+# 21m. The pull request text names what was removed or decided, whatever the body says
+bash "$GATE" rethink --root "$REPO7" --about "old check" --next drop --user "drop it, we replaced that tool" >/dev/null
+gh7_reset; open_pr7 7 OPEN me
+pr7 --body-file "$BODY7" >/dev/null
+sent=$(gh7_log | sed -n 's/.*\[--body-file\]\[\([^]]*\)\].*/\1/p')
+check_contains "the body is kept" "## Validation" "$(cat "$sent" 2>/dev/null)"
+check_contains "the user's words are added to it" "old check (drop, the user said: drop it, we replaced that tool" "$(cat "$sent" 2>/dev/null)"
+rm -f "$REPO7/.factory/rethinks.json"
 
 # 21h. A relative body path is read from the caller's directory, not the repository
 rm -f "$GH7/log"
@@ -1212,7 +1387,7 @@ order9() {
   pr9; repo9
   echo '[{"name":"test","bucket":"pass"},{"name":"docs","bucket":"skipping"}]' > "$GH7/checks"
 }
-review9() { bash "$GATE" record-review --root "$REPO9" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
+review9() { bash "$GATE" record-review --root "$REPO9" --target impl --inline --provider codex --findings "$(findings)" --verdict "$1" >/dev/null 2>&1; }
 # Runs merge, expecting a refusal whose Next: contains $2, that changes nothing on GitHub or in the order.
 refuses9() {
   local got code

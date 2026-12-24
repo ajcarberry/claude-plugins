@@ -6,7 +6,7 @@ set -euo pipefail
 unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR
 
 usage() {
-  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|push|pr|merge|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
+  echo "Usage: factory-gate.sh <init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|rethink|push|pr|merge|repin-inspect|check-cmd|session-start|archive|clean> [options]" >&2
   exit 2
 }
 
@@ -583,8 +583,126 @@ exit_code_is_honest() {
   case "$bare" in *";"*|*"||"*|*"&"*) return 1 ;; esac
 }
 
+# Refuses to go on with $3 because of $2 until the questions about it are answered in writing.
+refuse_until_rethought() {
+  refuse "$2" "run \"$GATE_SELF\" rethink --root \"$1\" --about $(shell_quote "$3") --need '<what do we really need to know? Say it without naming the check>' --assumes '<what does this check or finding assume, and has the failure just shown that to be wrong? So is the work broken, or the check? Point to the evidence in the source or the documentation; hard to pass is no evidence>' --direct '<what is the most direct way to know it?>' --next <fix|replace|ask>. The work is broken: fix the work and leave the check alone. The check is broken: replace it with the most direct one, do not make it smarter; --with '<the new check>' and --proof '<how you saw it fail when what we care about is really broken, and pass when it is fine>'; the old one stays until the independent reviewer confirms that. Anything else, so also when it is not needed at all or you cannot repair the cause here: ask, with --recommend '<what you would do>', and go on with the rest of the work. Never remove, skip or weaken a test, a check, a requirement or a security finding on your own"
+}
+
+# Prints the current branch's rethinks as a JSON array, oldest first. For one subject only the last one counts.
+rethinks_of() {
+  local out
+  out=$(jq -c --arg b "$(current_branch_of "$1")" '.[$b] // []' "$1/.factory/rethinks.json" 2>/dev/null) || out=""
+  printf '%s' "${out:-[]}"
+}
+
+# Prints, as a JSON array, the subjects that wait for the user's answer or for the reviewer's confirmation.
+waiting_subjects() {
+  rethinks_of "$1" | jq -c 'group_by(.about) | map(last | select(.waits) | .about)'
+}
+
+# Adds rethink $2 (a JSON object) for the current branch, and notes it in the log.
+add_rethink() {
+  local file="$1/.factory/rethinks.json" list="$1/.factory/checks.json" all branch reviews about tmp
+  branch=$(current_branch_of "$1")
+  about=$(jq -r '.about' <<< "$2")
+  all=$(jq -c 'objects' "$file" 2>/dev/null) || all=""
+  [ -n "$all" ] || all='{}'
+  reviews=$(jq '.reviews | length' "$1/.factory/state.json" 2>/dev/null) || reviews=0
+  jq --arg b "$branch" --argjson r "$2" --argjson n "$reviews" '.[$b] += [$r + {reviews: $n}]' <<< "$all" > "$file.tmp.$$"
+  mv "$file.tmp.$$" "$file"
+  printf -- '- %s rethink %s: %s\n' "$(iso_now)" "$about" "$(jq -r '"\(.next)\(.text)"' <<< "$2")" >> "$1/.factory/log.md"
+  # One failure stays on the count, so the next one asks again.
+  if [ -f "$list" ] && [ "$(jq '.waits' <<< "$2")" = "false" ]; then
+    tmp="$list.tmp.$$"
+    jq --arg b "$branch" --arg a "$about" 'if (.[$b].failed[$a] // 0) >= 2 then .[$b].failed[$a] = 1 else . end' "$list" > "$tmp"
+    mv "$tmp" "$list"
+  fi
+}
+
+# Records the answers before a third try. The agent may try again; a removal needs the user's words (--user), and a
+# replacement the reviewer (record-review --confirms). The gate cannot tell who said something: it makes it visible.
+cmd_rethink() {
+  require_jq
+  local root_arg="$PWD" about="" need="" assumes="" direct="" next="" with="" proof="" recommend="" user="" by_user="false"
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --root) root_arg="$2"; shift 2 ;;
+      --about) about="$2"; shift 2 ;;
+      --need) need="$2"; shift 2 ;;
+      --assumes) assumes="$2"; shift 2 ;;
+      --direct) direct="$2"; shift 2 ;;
+      --next) next="$2"; shift 2 ;;
+      --with) with="$2"; shift 2 ;;
+      --proof) proof="$2"; shift 2 ;;
+      --recommend) recommend="$2"; shift 2 ;;
+      --user) user="$2"; by_user="true"; shift 2 ;;
+      *) echo "Unknown arg: $1" >&2; exit 2 ;;
+    esac
+  done
+  local root text waits="false" said
+  root=$(resolve_root "$root_arg")
+  given() { [[ "$1" == *[![:space:]]* ]]; }
+  given "$about" || refuse "an answer is missing (--about names the check or the point)" "add --about '<check or point>'"
+  said="\"$GATE_SELF\" rethink --root \"$root\" --about $(shell_quote "$about") --next <fix|drop> --user '<what the user said>'"
+  if [ "$by_user" = "true" ]; then
+    given "$user" || refuse "--user is empty (it records what the user answered, in their words)" "ask the user, then run $said"
+    case "$next" in fix|drop) ;; *) refuse "--next is '$next'" "with --user it is fix (it stays) or drop (it goes)" ;; esac
+    text=", the user said: $user"
+  else
+    [ "$next" != "drop" ] || refuse "an agent does not remove anything on its own (only the user decides that)" \
+      "propose it with --next ask --recommend '<why it can go>'; when the user has answered, run $said"
+    given "$need" && given "$assumes" && given "$direct" || refuse "an answer is missing (all three questions come before the next try)" \
+      "give --need, --assumes and --direct, each with text"
+    [ "$next" = "ask" ] || [ "$(rethinks_of "$root" | jq --arg a "$about" 'map(select(.about == $a)) | last | .waits == true and .next == "ask"')" = "false" ] || \
+      refuse "$(shell_quote "$about") waits for the user (the agent asked, so the agent does not decide it)" "when the user has answered, run $said"
+    text=". We need to know: $need; the check assumes: $assumes; most direct: $direct"
+    case "$next" in
+      fix) ;;
+      replace)
+        given "$with" && given "$proof" || refuse "a replacement needs proof (a new check can pass because it checks nothing)" \
+          "add --with '<the new check>' and --proof '<how you saw it fail when what we care about is really broken, and pass when it is fine>'"
+        [ "$(jq --arg b "$(current_branch_of "$root")" --arg a "$about" '.[$b].checks // [] | index([$a]) != null' "$root/.factory/checks.json" 2>/dev/null)" != "true" ] \
+          || exit_code_is_honest "$with" || refuse "the check $(shell_quote "$with") joins commands with ;, ||, & or a line break (a failed part could still exit 0)" "put it in a script that exits non-zero on any failure"
+        waits="true"; text=", waits for an answer. New: $with; proof: $proof$text" ;;
+      ask)
+        given "$recommend" || refuse "a question to the user needs a recommendation" "add --recommend '<what you would do, and why>'"
+        waits="true"; text=", waits for an answer$text; recommended: $recommend" ;;
+      *) refuse "--next is '$next'" "use fix (try again), replace (a better check, with proof) or ask (the user decides)" ;;
+    esac
+  fi
+  ensure_exclude "$root"
+  mkdir -p "$root/.factory"
+  add_rethink "$root" "$(jq -nc --arg a "$about" --arg n "$next" --arg w "$with" --arg t "$text" --argjson waits "$waits" \
+    '{about: $a, next: $n, with: $w, text: ($t | gsub("\\s+"; " ")), waits: $waits, may_drop: ($n == "drop")}')"
+  case "$next" in
+    ask) echo "rethink: noted. Next: go on with the rest of the work, bring the user this one question with your recommendation, then run $said." ;;
+    replace) echo "rethink: noted. Next: keep the old check, go on, and have the independent reviewer confirm the new one (record-review --confirms $(shell_quote "$about"))." ;;
+    *) echo "rethink: noted in $root/.factory/log.md. Next: $next it." ;;
+  esac
+}
+
+# Refuses another $2 review while a point of the latest one was blocked before and has no answers yet.
+require_rethought_points() {
+  local point
+  [ -f "$1/.factory/state.json" ] || return 0
+  point=$(jq -r --arg t "$2" --argjson rethinks "$(rethinks_of "$1")" '
+    [.reviews | to_entries[] | select(.value.target == $t)] as $r
+    | ($r | last // empty) as $last
+    | first(($last.value.points // [])[] as $p
+        | select([$r[] | select((.value.points // []) | index([$p]))] | length >= 2)
+        | select($rethinks | map(select(.about == $p)) | last | . == null or ((.waits or .reviews > $last.key) | not))
+        | $p)' "$1/.factory/state.json")
+  [ -z "$point" ] || refuse_until_rethought "$1" "$2 reviews have blocked on $(shell_quote "$point") more than once (three questions come before a third try)" "$point"
+}
+
+# Prints the test files that lose lines between commit $2 and HEAD, one per line. A moved or binary file counts too.
+shrunk_tests() {
+  git -C "$1" -c core.quotepath=off diff --numstat --no-renames "$2" HEAD 2>/dev/null \
+    | awk -F '\t' '$2 != "0" { print $3 }' | grep -iE '(^|/)(tests?|specs?|__tests__|evals?)/|(^|/)test_|[._-](test|spec)s?\.' || true
+}
+
 # Runs the checks itself and writes the clean stamp only when every one of them exits 0 on an unchanged tree. The checks
-# are remembered for the branch, so a later call runs all of them again: leaving one out takes an explicit --drop.
+# are remembered for the branch, so a later call runs all of them again: none is left out by mistake.
 cmd_validate() {
   require_jq
   local root_arg="$PWD" add='[]' drop='[]' parallel="false" bad="" unknown_arg=""
@@ -631,10 +749,28 @@ cmd_validate() {
   # One record per branch, so that work on another branch does not make this one forget a failed check.
   all=$(jq -c 'objects' "$list" 2>/dev/null) || all=""
   [ -n "$all" ] || all='{}'
+  # A check that waits for an answer does not run, and holds the stamp. One that failed twice in a row needs answers.
+  local failures stuck waiting decided own
+  waiting=$(waiting_subjects "$root")
+  failures=$(jq -c --arg b "$branch" '.[$b].failed // {}' <<< "$all")
+  stuck=$(jq -r --argjson w "$waiting" 'first(to_entries[] | select(.value >= 2) | .key | select([.] | inside($w) | not))' <<< "$failures")
+  if [ -n "$stuck" ]; then
+    rm -f "$pending"
+    refuse_until_rethought "$root" "the check $(shell_quote "$stuck") has failed twice in a row (three questions come before a third try)" "$stuck"
+  fi
   checks=$(jq -c --arg b "$branch" '.[$b].checks // []' <<< "$all")
   unknown=$(jq -r --argjson have "$checks" '. - $have | .[]' <<< "$drop")
+  # A check goes only with the user's words or a confirmed replacement, which then takes its place.
+  decided=$(rethinks_of "$root" | jq -c 'group_by(.about) | map(last | select(.may_drop))')
+  own=$(jq -r --argjson have "$checks" --argjson d "$decided" 'first((. - (. - $have) - ($d | map(.about)))[])' <<< "$drop")
+  if [ -n "$own" ]; then
+    rm -f "$pending"
+    refuse_until_rethought "$root" "an agent does not remove a check on its own, and nobody has decided that $(shell_quote "$own") goes" "$own"
+  fi
+  add=$(jq -c --argjson d "$decided" --argjson drop "$drop" '. + ($d | map(select(.next == "replace" and ([.about] | inside($drop))) | .with))' <<< "$add")
   checks=$(jq -c --argjson add "$add" --argjson drop "$drop" 'reduce (. - $drop + $add)[] as $c ([]; if index([$c]) then . else . + [$c] end)' <<< "$checks")
-  jq --arg b "$branch" --argjson c "$checks" '.[$b].checks = $c' <<< "$all" > "$list"
+  all=$(jq -c --arg b "$branch" --argjson c "$checks" '.[$b].checks = $c' <<< "$all")
+  printf '%s\n' "$all" > "$list"
   if [ -n "$unknown" ] || [ "$checks" = "[]" ]; then
     rm -f "$pending"
     [ -z "$unknown" ] || refuse "there is no check $(shell_quote "$unknown") to drop (the checks are listed in $list)" "copy its exact text from there"
@@ -642,6 +778,8 @@ cmd_validate() {
   fi
 
   local count i cmd rc failed="" pids=""
+  waiting=$(jq -c --argjson w "$waiting" '. - (. - $w)' <<< "$checks")
+  checks=$(jq -c --argjson w "$waiting" '. - $w' <<< "$checks")
   count=$(jq 'length' <<< "$checks")
   rm -rf "$dir/validation-logs"
   mkdir "$dir/validation-logs"
@@ -660,15 +798,23 @@ cmd_validate() {
     echo "== $cmd"
     tail -n 40 "$dir/validation-logs/$i.log"
     echo "== exit $rc (full output: $dir/validation-logs/$i.log)"
-    [ "$rc" -eq 0 ] || failed="$failed${failed:+, }$(shell_quote "$cmd")"
+    if [ "$rc" -eq 0 ]; then
+      failures=$(jq -c --arg c "$cmd" 'del(.[$c])' <<< "$failures")
+    else
+      failed="$failed${failed:+, }$(shell_quote "$cmd")"
+      failures=$(jq -c --arg c "$cmd" '.[$c] = (.[$c] // 0) + 1' <<< "$failures")
+    fi
   done
 
   local started
   started=$(cat "$pending" 2>/dev/null) || started=""
   [ "$started" = "$$ $snapshot" ] || refuse "another validation of $root started during this one (neither run can write a stamp)" "run $again, which runs all $count checks again"
   rm -f "$pending"
+  jq --arg b "$branch" --argjson f "$failures" '.[$b].failed = $f' <<< "$all" > "$list"
   [ -z "$failed" ] || refuse "no stamp was written, because these checks failed: $failed" \
-    "find out why (procedures/08-validate.md, Step 4), then run $again, which runs all $count checks again; --drop '<check>' removes one that is wrong or not needed"
+    "find out why (procedures/08-validate.md, Step 4), then run $again, which runs all $count checks again. A check you think is wrong stays; rethink says how to propose another"
+  [ "$waiting" = "[]" ] || refuse "no stamp was written: the other checks passed, but one waits for an answer: $(jq -r 'map("\u0027\(.)\u0027") | join(", ")' <<< "$waiting")" \
+    "go on with the rest of the work, and record the answer with rethink --user, or the reviewer's confirmation with record-review --confirms"
   if [ -n "$(git -C "$root" status --porcelain 2>/dev/null || echo err)" ] \
     || [ "$snapshot" != "$(git -C "$root" rev-parse 'HEAD^{tree}' HEAD | tr '\n' ' ')$(current_branch_of "$root")" ]; then
     refuse "the tree, HEAD or branch changed during validation (the checks may have seen something else)" "commit or discard the changes, then run $again"
@@ -739,7 +885,13 @@ cmd_brief() {
       "commit or discard the changes, then run $again"
   fi
 
-  local head base merge_base context=""
+  require_rethought_points "$root" "$target"
+
+  local head base merge_base context="" subject="change" points=""
+  [ "$target" = "impl" ] || subject="plan"
+  [ ! -f "$root/.factory/state.json" ] || points=$(jq -r --arg t "$target" --argjson rethinks "$(rethinks_of "$root")" '
+    ([.reviews[] | select(.target == $t) | (.points // [])[]] + ($rethinks | map(.about))) | unique[] as $p
+    | "  - \($p)" + ($rethinks | map(select(.about == $p)) | last | if . then " (\(.next)\(.text))" else "" end)' "$root/.factory/state.json")
   head=$(git -C "$root" rev-parse HEAD)
   base=""
   [ -f "$root/.factory/state.json" ] && base=$(jq -r '.base // ""' "$root/.factory/state.json")
@@ -784,7 +936,12 @@ cmd_brief() {
     else
       echo "- Read the blueprint and the code it cites. Do not run commands that change any state."
     fi
-    echo "- Read the surrounding source before reporting. Keep a finding only if another qualified engineer reading the same change would flag it independently, and cite file:line evidence for it."
+    echo "- Read the surrounding source first. Before you block, name a case that can really occur, and look for what else already prevents the failure; repairing it later does not count. If something this $subject adds is not needed, say so in a note."
+    echo "- Block only on a real failure that this $subject causes or makes worse. An unmet acceptance criterion counts, and so does any security hole it opens or widens, however hard to trigger. What was there before, theory and preference are Nit: notes."
+    echo "- Give the blockers as one JSON array of objects, every field filled in: point (a short name), where (file:line), failure (what goes wrong), trigger (the input or state that causes it), cause (how this $subject causes or worsens it), uncovered (what else could prevent it, and why it does not)."
+    echo "- Block a test, check, requirement or security finding that was removed, skipped or weakened on the builder's word. It needs the user's words below, or a replacement that you confirm: check yourself that the old one rests on a wrong assumption or is less direct, and that the new one fails when what it is for is really broken and passes when it is fine. Then write 'confirmed: <its name>'."
+    [ -z "$points" ] || printf '%s\n' "- Points blocked before or decided since. Use the same name if you block on one again; one that waits for the user is not yours to block again:" "$points"
+    [ "$target" != "impl" ] || [ -z "$(shrunk_tests "$root" "$merge_base")" ] || { echo "- These test files lose lines against the base. Read each diff for such a removal:"; shrunk_tests "$root" "$merge_base" | sed 's/^/  - /'; }
     echo "- Report blocking findings first, then Nit: items, then a one-word verdict: clean or blocked, with the full SHA you reviewed."
     echo
     echo "$BRIEF_MARKER"
@@ -799,7 +956,7 @@ cmd_brief() {
 
 cmd_record_review() {
   require_jq
-  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0" inline="false" given=""
+  local root_arg="$PWD" target="impl" provider="unknown" verdict="clean" blockers="0" inline="false" given="" findings="" points='[]' confirms="" confirmed=""
   while [ $# -gt 0 ]; do
     case "$1" in
       --root) root_arg="$2"; shift 2 ;;
@@ -807,6 +964,8 @@ cmd_record_review() {
       --provider) provider="$2"; shift 2 ;;
       --verdict) verdict="$2"; shift 2 ;;
       --blockers) blockers="$2"; shift 2 ;;
+      --findings) findings="$2"; shift 2 ;;
+      --confirms) confirms="$2"; shift 2 ;;
       --head) given=$(printf '%s' "$2" | tr 'A-F' 'a-f'); shift 2 ;;
       --inline) inline="true"; shift ;;
       *) shift ;;
@@ -838,6 +997,30 @@ cmd_record_review() {
            "have the reviewer review $head from $root/.factory/$brief_name, then record that verdict with --head $head" ;;
     esac
   fi
+  require_rethought_points "$root" "$target"
+  if [ -n "$confirms" ]; then
+    [ "$inline$target" = "falseimpl" ] || refuse "only an independent reviewer of the implementation confirms a replacement (an inline pass is the builder's own)" \
+      "have an independent reviewer check it, or ask the user"
+    confirmed=$(rethinks_of "$root" | jq -c --arg a "$confirms" --arg by "$provider at ${head:0:12}" \
+      'map(select(.about == $a)) | last | select(.next == "replace" and .waits) | .waits = false | .may_drop = true | .text |= sub("^, waits for an answer"; ", confirmed by \($by)")')
+    [ -n "$confirmed" ] || refuse "there is no replacement of $(shell_quote "$confirms") to confirm" "copy the exact name from the brief"
+  fi
+  if [ "$verdict" = "blocked" ]; then
+    local gap
+    gap=$(jq -r 'if type != "array" or length == 0 then "it holds no JSON array of blockers" else
+      first(to_entries[] | .key as $i | .value as $v | ("point", "where", "failure", "trigger", "cause", "uncovered")
+        | select(($v | type) != "object" or ($v[.] | type) != "string" or ($v[.] | test("\\S") | not))
+        | "blocker \($i + 1) has no \(.)") // "" end' "$findings" 2>/dev/null) || gap="it is missing or not JSON"
+    [ -z "$gap" ] || refuse "the --findings file '$findings' does not support a block: $gap (a blocker is a real failure this work causes or makes worse, and nothing else covers)" \
+      "have the reviewer fill in point, where, failure, trigger, cause and uncovered for each blocker; one the reviewer cannot fill in is a note, so take it out, and record the review as clean if none is left"
+    points=$(jq -c 'map(.point) | unique' "$findings")
+    # A new round on a point that waits for the user settles nothing: it already holds publishing.
+    local asked
+    asked=$(rethinks_of "$root" | jq -r --argjson p "$points" 'group_by(.about) | map(last | select(.waits and .next == "ask") | .about | select(. as $a | $p | index([$a]))) | first // ""')
+    [ -z "$asked" ] || refuse "$(shell_quote "$asked") waits for the user (it already holds publishing, so another block adds nothing)" \
+      "take it out of the findings, tell the user anything new in it, and record the rest, or clean if none is left; a different failure gets its own name"
+    blockers=$(jq 'length' "$findings")
+  fi
   tree=$(git -C "$root" rev-parse "$head^{tree}" 2>/dev/null || echo "")
   now=$(iso_now)
   local tmp="$state_file.tmp.$$"
@@ -846,12 +1029,13 @@ cmd_record_review() {
   # is the largest.
   jq --arg target "$target" --arg provider "$provider" --arg verdict "$verdict" \
      --argjson blockers "$blockers" --arg head "$head" --arg tree "$tree" --arg now "$now" \
-     --argjson inline "$inline" \
-    '.reviews += [{target:$target,provider:$provider,verdict:$verdict,blockers:$blockers,head:$head,tree:$tree,inline:$inline,at:$now}]
+     --argjson inline "$inline" --argjson points "$points" \
+    '.reviews += [{target:$target,provider:$provider,verdict:$verdict,blockers:$blockers,head:$head,tree:$tree,inline:$inline,points:$points,at:$now}]
      | .review_cycles = ([.reviews | group_by(.target)[] | (.[0:-1] | map(select(.verdict == "blocked")) | length)] | max // 0)
      | .updated_at = $now' \
     "$state_file" > "$tmp"
   mv "$tmp" "$state_file"
+  [ -z "$confirmed" ] || add_rethink "$root" "$confirmed"
   echo "record-review: recorded $verdict $target review ($blockers blockers) from $provider at ${head:0:12}."
   if [ "$verdict" = "blocked" ]; then
     local prior max
@@ -913,6 +1097,10 @@ require_publishable() {
   esac
   [ "$cur_branch" = "$branch" ] || refuse "on branch $cur_branch, but the work order is for $branch ($cmd publishes the order's branch only)" \
     "git switch $branch, or start a new work order for $cur_branch"
+  local waiting
+  waiting=$(waiting_subjects "$root" | jq -r 'map("\u0027\(.)\u0027") | join(", ")')
+  [ -z "$waiting" ] || refuse "$waiting waits for an answer ($cmd publishes nothing that is undecided)" \
+    "bring the user the question with your recommendation and record the answer with rethink --user, or the reviewer's confirmation of a replacement with record-review --confirms, then run $again"
   check_stamp_fresh "$root" || refuse "the validation stamp does not match this tree ($cmd publishes validated code only)" \
     "run validation (procedures/08-validate.md), which writes a fresh stamp, then run $again"
 
@@ -936,6 +1124,13 @@ require_publishable() {
       refuse "the latest clean impl review covers ${last_head:0:12}, not the current HEAD ${head:0:12} (commits after a review need their own pass)" \
         "$brief_fix"
     fi
+    # While a point waited, reviews left it out. Once it is to be fixed, a clean one from before does not cover it.
+    local unfixed
+    unfixed=$(jq -r --argjson rethinks "$(rethinks_of "$root")" '([.reviews | to_entries[] | select(.value.target == "impl") | .key] | last) as $last
+      | [.reviews[].points // [] | .[]] as $points
+      | $rethinks | group_by(.about) | map(last | select(.next == "fix" and .reviews > $last) | .about | select(. as $a | $points | index([$a]))) | first // ""' "$state_file")
+    [ -z "$unfixed" ] || refuse "there is no review since it was decided to fix $(shell_quote "$unfixed") ($cmd publishes reviewed code only)" \
+      "fix it, validate, then $brief_fix"
   fi
 }
 
@@ -1048,6 +1243,21 @@ cmd_pr() {
   done
   [ -z "$missing" ] || refuse "the body has no $missing heading (readers need what changed, how it was validated and who reviewed it)" \
     "add $missing to $body, then run $again"
+
+  # What was decided, replaced or cut goes into the text whatever the body says.
+  local decisions shrunk order_base
+  order_base=$(jq -r '.base' "$state_file")
+  decisions=$(rethinks_of "$root" | jq -r '.[] | select(.may_drop or (.text | startswith(", the user said"))) | "- \(.about) (\(.next)\(.text))"')
+  shrunk=$(shrunk_tests "$root" "$(git -C "$root" merge-base "refs/remotes/origin/$order_base" HEAD 2>/dev/null || git -C "$root" merge-base "$order_base" HEAD 2>/dev/null)")
+  if [ -n "$decisions$shrunk" ]; then
+    {
+      cat "$body"
+      printf '\n## Removed, replaced or decided\n\nWritten by the gate from what the agent recorded. It cannot prove that the user said it.\n\n'
+      [ -z "$decisions" ] || printf '%s\n' "$decisions"
+      [ -z "$shrunk" ] || printf -- '- Test file that loses lines: `%s`\n' "${shrunk//$'\n'/\`, \`}"
+    } > "$root/.factory/pr-body-sent.md"
+    body="$root/.factory/pr-body-sent.md"
+  fi
 
   command -v gh >/dev/null 2>&1 || refuse "gh is not installed (pr opens the pull request with it)" \
     "ask the user to install gh and run gh auth login, then run $again"
@@ -1316,7 +1526,7 @@ merge_approval_reason() {
   local word='(^|[^A-Za-z0-9_./-])merge([^A-Za-z0-9_./-]|$)'
   local redir='([[:space:]]*[0-9&]*[<>]+&?[[:space:]]*[^[:space:]<>]+)*'
   local script='(factory-gate\.sh|[$][^[:space:]]*|[$][(][^)]*[)][^[:space:]]*|`[^`]*`[^[:space:]]*)'
-  local others='init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|push|pr|repin-inspect|check-cmd|session-start|archive|clean'
+  local others='init|set-stakes|advance|next|status|validate|stamp-fail|brief|record-review|rethink|push|pr|repin-inspect|check-cmd|session-start|archive|clean'
   local git_merge='(^|[[:space:];&|(])git([[:space:]]+-[^[:space:]]+([[:space:]]+[^-[:space:]][^[:space:]]*)?)*[[:space:]]+merge([[:space:];&|)]|$)'
   # Without quotes and line breaks, every ordinary spelling looks the same. Then drop plain git
   # merges and the gate's other commands, whose arguments may well say "merge".
@@ -1598,6 +1808,7 @@ case "$SUBCMD" in
   stamp-fail) cmd_stamp_fail "$@" ;;
   brief) cmd_brief "$@" ;;
   record-review) cmd_record_review "$@" ;;
+  rethink) cmd_rethink "$@" ;;
   push) cmd_push "$@" ;;
   pr) cmd_pr "$@" ;;
   merge) cmd_merge "$@" ;;
