@@ -31,15 +31,9 @@ Check `~/.agents/factory.json` and `<repo>/.agents/factory.json`:
   - When high-stakes reviewers execute tests or builds, or validation writes untracked files: use `--worktree new-child --setup skip`, verify the child checks out the pinned SHA and has dependencies ready before running tests.
 - Set bounded deadlines; on stall/timeout at Tier 4 escalate to the user, at Tier 2–3 fall back to a fresh subagent with logged degraded provenance.
 
-## Independent-Reviewer Noise Filter
+## What Blocks
 
-Keep a finding only if another qualified engineer reading the same diff and project rules would independently flag it. Drop:
-- Pre-existing issues on untouched lines
-- Uncodified stylistic preferences
-- Issues already covered by lint/typecheck/tests
-- Unverified speculation (reviewers must read surrounding source files before reporting)
-
-Classify surviving items as **`blocking`** (incorrect behavior, data loss, security flaw, broken contract, project-rule violation) or **`nit`** (prefixed `Nit:`; never blocks; handled by the nit policy in `commit-conventions`).
+The brief states the rule: a **`blocking`** finding is a real failure this work causes or makes worse, that nothing else prevents. Everything else is a **`nit`** (prefixed `Nit:`; never blocks; handled by the nit policy in `commit-conventions`). Drop what lint, types or tests already report. The gate records a block only with the reviewer's findings file, every field filled in, and holds the third review of a point until the builder has answered what we need to know and whether the work or the check is broken (`rethink`). Record a replacement that the reviewer confirmed with `record-review --confirms <its name>`.
 
 ## Disagreement, Arbiter & Recording
 
@@ -47,4 +41,4 @@ Never blindly average conflicting opinions — verify disputed claims directly a
 - **Tier 2–3 (1 reviewer):** If the builder still disputes a `blocking` finding after checking the code, dispatch the **3rd provider** (if available; neither builder nor original reviewer) with the pinned SHA, finding, and rebuttal for a binding verdict.
 - **Tier 4 (2 reviewers):** Both other providers already served on the panel — do not silently overrule a minority blocker; escalate unresolved disputes.
 - **Any tier:** a dismissed or disputed blocker goes into the PR body verbatim with code-verified evidence, next to the exact reviewer provenance.
-- **Record each pass once, after any arbitration** (an overruled blocker is recorded as `clean`): `"<gate>" record-review --root "<repo>" --target <impl|blueprint> --provider "<providers>" --verdict <clean|blocked> --blockers <n> --head <SHA the reviewer named>` (for an inline pass, `--inline` instead of `--head`). The gate counts cycles from these records; when it prints the Andon line, stop and escalate. Standalone runs need no record.
+- **Record each pass once, after any arbitration** (an overruled blocker is recorded as `clean`): `"<gate>" record-review --root "<repo>" --target <impl|blueprint> --provider "<providers>" --verdict <clean|blocked> --head <SHA the reviewer named>` (when blocked, add `--findings <file with the reviewer's JSON array>`; for an inline pass, `--inline` instead of `--head`). The gate counts cycles from these records; when it prints the Andon line, stop and escalate. Standalone runs need no record.
