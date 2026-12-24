@@ -106,6 +106,14 @@ The eight station skills set `disable-model-invocation: true` (Claude Code) and 
 * **Antigravity:** does not honour either flag and has no explicit-only setting, so an agent there can start a station skill without being asked. The no-self-start guard does not hold on Antigravity; this gap is tracked in issue #7. Name the skill (`/factory <task>`) to make sure it is used.
 * **Claude Code subagents:** Claude Code refuses these skills inside a subagent, even when named. Run the work order in the delegating session or a top-level worker. If you explicitly want a subagent to run one, tell it to take `installPath` for `factory@factory` from `claude plugin list --json` and follow the End-to-End Execution Loop in `<installPath>/skills/factory/SKILL.md`.
 
+## Upgrading from 3.1.0 to 4.0.0
+
+* **The gate runs the checks.** `validate --check '<command>'` replaces `stamp-begin` and `stamp-clean`, which now refuse and name it. It stamps only when every check exits 0.
+* **A blocked review needs its findings.** `record-review --verdict blocked` refuses without `--findings <file>`, a JSON array that the reviewer fills in as the brief describes.
+* **A third try needs three answers.** After two failures in a row of one check, or two blocks on one point, the gate refuses to go on until `rethink` has recorded them. The agent may try again, propose a better check or ask you. It cannot drop a check or a finding itself: that takes your answer, or a replacement that the independent reviewer confirmed. The gate cannot prove that an answer is yours, so it puts it into the log, the review brief and the pull request text.
+
+A work order in progress keeps its state and its stamp. Reviews recorded before the update do not count towards a repeated point.
+
 ## Upgrading from 2.1.0 to 3.0.0
 
 **What changes:**
