@@ -573,8 +573,9 @@ cmd_status() {
     }'
 }
 
-# True when shell command $1 is not empty and its exit code cannot hide a failure inside it: with pipefail, only "&&" and "|" may join
-# commands. After ";", "||", "&" or a line break, a failed part can still end in exit 0.
+# True when shell command $1 is not empty and joins commands only with "&&" and "|", so that with pipefail a failed one
+# fails the whole. After ";", "||", "&" or a line break it can still end in exit 0. Whether a single command reports its
+# own failure is up to that command: test -z "$(grep x missing-file)" passes, here as in any shell.
 exit_code_is_honest() {
   local bare
   [[ "$1" == *[![:space:]]* ]] || return 1
