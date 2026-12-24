@@ -599,7 +599,7 @@ cmd_validate() {
       *) unknown_arg="${unknown_arg:-$1}"; shift ;;
     esac
   done
-  local root dir again branch snapshot list checks unknown
+  local root dir again branch snapshot list all checks unknown
   root=$(resolve_root "$root_arg")
   dir="$root/.factory"
   again="\"$GATE_SELF\" validate --root \"$root\""
@@ -628,10 +628,13 @@ cmd_validate() {
   fi
 
   list="$dir/checks.json"
-  checks=$(jq -c --arg b "$branch" 'if .branch == $b then .checks else [] end' "$list" 2>/dev/null) || checks='[]'
-  unknown=$(jq -r --argjson have "${checks:-[]}" '. - $have | .[]' <<< "$drop")
-  checks=$(jq -c --argjson add "$add" --argjson drop "$drop" 'reduce (. - $drop + $add)[] as $c ([]; if index([$c]) then . else . + [$c] end)' <<< "${checks:-[]}")
-  jq -n --arg b "$branch" --argjson c "$checks" '{branch: $b, checks: $c}' > "$list"
+  # One record per branch, so that work on another branch does not make this one forget a failed check.
+  all=$(jq -c 'objects' "$list" 2>/dev/null) || all=""
+  [ -n "$all" ] || all='{}'
+  checks=$(jq -c --arg b "$branch" '.[$b].checks // []' <<< "$all")
+  unknown=$(jq -r --argjson have "$checks" '. - $have | .[]' <<< "$drop")
+  checks=$(jq -c --argjson add "$add" --argjson drop "$drop" 'reduce (. - $drop + $add)[] as $c ([]; if index([$c]) then . else . + [$c] end)' <<< "$checks")
+  jq --arg b "$branch" --argjson c "$checks" '.[$b].checks = $c' <<< "$all" > "$list"
   if [ -n "$unknown" ] || [ "$checks" = "[]" ]; then
     rm -f "$pending"
     [ -z "$unknown" ] || refuse "there is no check $(shell_quote "$unknown") to drop (the checks are listed in $list)" "copy its exact text from there"

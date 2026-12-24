@@ -197,6 +197,15 @@ echo "999999 interrupted" > "$REPO2/.factory/validation-pending"
 val >/dev/null
 check "what an interrupted run left behind does not block the next" "0 true" "$? $(fresh "$REPO2")"
 
+# 5f. The checks of a branch survive work on another one
+val --check false >/dev/null
+git -C "$REPO2" checkout -q -b feat/detour
+val --check true >/dev/null
+check "a branch has its own checks" "0 true" "$? $(fresh "$REPO2")"
+git -C "$REPO2" checkout -q feat/std
+unstamped "a failed check left out after a detour to another branch" "failed: 'false'" --check true
+rm -f "$REPO2/.factory/checks.json"
+
 # 5d. The commands that took the agent's word are gone and name the new one
 for c in stamp-begin stamp-clean; do
   bash "$GATE" stamp-fail --root "$REPO2"

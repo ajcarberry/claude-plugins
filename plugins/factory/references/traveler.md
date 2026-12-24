@@ -10,7 +10,7 @@
 ├── redline-prompt.md     # Blueprint review brief (written by `factory-gate.sh brief`)
 ├── inspect-prompt.md     # Implementation review brief (written by `factory-gate.sh brief`)
 ├── validation-stamp      # "clean <tree-sha> <head-sha> <branch> <ISO-8601>", written only by `factory-gate.sh validate`
-├── checks.json           # The checks `validate` runs on this branch
+├── checks.json           # The checks `validate` runs, per branch
 └── packets/              # Optional parallel work-cell briefs (P1.md, P2.md, ...)
 ```
 
