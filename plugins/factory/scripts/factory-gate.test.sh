@@ -97,6 +97,7 @@ hooks() {
   [ "$(cat "$T/claude.rc")" = "0" ] || claude="exit$(cat "$T/claude.rc")"
   echo "${claude:-allow} $(jq -r '.decision' "$T/agy.out") $(cat "$T/codex.out")"
 }
+stamp() { bash "$GATE" validate --root "$1" --check true >/dev/null; }
 fresh() { FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$1" --json | jq -r '.stamp_fresh'; }
 
 # 1. Init creates .factory/state.json and excludes .factory/ via info/exclude
@@ -140,26 +141,82 @@ jq -n --arg cwd "$REPO2" --arg cmd "\"$GATE\" merge --root \"$REPO\"" '{cwd:$cwd
   | FACTORY_SKIP_GATE=1 bash "$CODEX_HOOK" >/dev/null 2>&1
 check "process env FACTORY_SKIP_GATE=1 (set by a person) skips it" "0" "$?"
 
-# 5. Content-addressed tree-hash stamp lifecycle
+# 5. validate runs the checks itself: only a run in which all of them exit 0 on an unchanged tree leaves a stamp
+val() { bash "$GATE" validate --root "$REPO2" "$@" 2>&1; }
+unstamped() { # <description> <text the refusal must contain> <validate args...>
+  local desc="$1" needle="$2" out rc; shift 2
+  out=$(val "$@"); rc=$?
+  check "no stamp: $desc" "1 false" "$rc $(fresh "$REPO2")"
+  check_contains "the refusal says why: $desc" "$needle" "$out"
+}
 echo "dirty" >> "$REPO2/a.txt"
-bash "$GATE" stamp-begin --root "$REPO2" >/dev/null 2>&1
-check "stamp-begin refuses dirty tree" "1" "$([ $? -ne 0 ] && echo 1 || echo 0)"
+unstamped "a dirty tree" "not clean" --check true
 git -C "$REPO2" checkout -- a.txt
+unstamped "no check at all" "no check was given"
 
-bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
-check "stamp-begin succeeds on clean tree" "0" "$?"
-
-# Simulate parallel worker edit during validation -> stamp-clean MUST fail!
-echo "race" >> "$REPO2/a.txt"
-bash "$GATE" stamp-clean --root "$REPO2" >/dev/null 2>&1
-check "stamp-clean rejects mid-validation edit race" "1" "$([ $? -ne 0 ] && echo 1 || echo 0)"
+# 5a. The old mistake: checks and stamp in one shell chain, and one part fails
+val --check true --check 'test -f missing.txt' --check 'echo last' >/dev/null; val >/dev/null
+check "a failed check in the middle of a chain leaves no stamp" "false" "$(fresh "$REPO2")"
+unstamped "the failed check is left out of the next call" "failed: 'test -f missing.txt'" --check true
+unstamped "the failed check is hidden behind a pipe" "failed: 'false | cat'" --drop 'test -f missing.txt' --check 'false | cat'
+unstamped "a dropped check that was never given" "no check 'nope' to drop" --drop nope
+val --drop 'false | cat' >/dev/null
+check "dropping the wrong check lets the others stamp" "0 true" "$? $(fresh "$REPO2")"
+for c in '' ' ' 'false; true' 'false || true' 'false & wait' $'false\ntrue' 'false && true; true'; do
+  unstamped "a check whose exit code can hide a failure: $c" "joins commands" --check "$c"
+done
+unstamped "an unknown argument" "unknown argument '--chekc'" --chekc true
+val --check "test \"a;b\" = 'a;b' && echo '|| &' 2>&1 | grep -q '&'" >/dev/null
+check "quoted separators, redirects, && and | are allowed" "0 true" "$? $(fresh "$REPO2")"
+unstamped "a command that does not exist" "failed: 'no-such-command-here'" --check no-such-command-here
+rm -f "$REPO2/.factory/checks.json"
+unstamped "a check that changes the tree" "changed during validation" --check 'echo race >> a.txt'
 git -C "$REPO2" checkout -- a.txt
+rm -f "$REPO2/.factory/checks.json"
+
+# 5b. Parallel parts: each exit code counts, and the parts overlap (each waits for the other's file)
+meet() { printf 'touch "%s" && timeout_at=$((SECONDS + 20)) && until test -f "%s" || test $SECONDS -gt $timeout_at\ndo sleep 0.1\ndone\ntest -f "%s"\n' "$T/$1" "$T/$2" "$T/$2" > "$T/meet-$1.sh"; }
+meet p1 p2; meet p2 p1
+val --parallel --check "bash '$T/meet-p1.sh'" --check "bash '$T/meet-p2.sh'" >/dev/null
+check "parallel checks run at the same time and stamp" "0 true" "$? $(fresh "$REPO2")"
+unstamped "one parallel part fails" "failed: 'false'" --parallel --check false
+rm -f "$REPO2/.factory/checks.json"
+
+# 5c. Two calls at once: neither can stamp for checks the other ran
+printf 'touch "%s"\nuntil test -f "%s"; do sleep 0.1; done\n' "$T/first-up" "$T/first-go" > "$T/hold.sh"
+val --check "bash '$T/hold.sh'" > "$T/first.out" & first=$!
+for _ in $(seq 100); do [ -f "$T/first-up" ] && break; sleep 0.1; done
+unstamped "a second validation during the first" "still running" --check true
+touch "$T/first-go"
+wait "$first"
+check "no stamp from the first one either" "1 false" "$? $(fresh "$REPO2")"
+check_contains "the first one says why" "another validation" "$(cat "$T/first.out")"
+val >/dev/null
+check "a later call runs the remembered checks and stamps" "0 true" "$? $(fresh "$REPO2")"
+echo "999999 interrupted" > "$REPO2/.factory/validation-pending"
+val >/dev/null
+check "what an interrupted run left behind does not block the next" "0 true" "$? $(fresh "$REPO2")"
+
+# 5f. The checks of a branch survive work on another one
+val --check false >/dev/null
+git -C "$REPO2" checkout -q -b feat/detour
+val --check true >/dev/null
+check "a branch has its own checks" "0 true" "$? $(fresh "$REPO2")"
+git -C "$REPO2" checkout -q feat/std
+unstamped "a failed check left out after a detour to another branch" "failed: 'false'" --check true
+rm -f "$REPO2/.factory/checks.json"
+
+# 5d. The commands that took the agent's word are gone and name the new one
+for c in stamp-begin stamp-clean; do
+  bash "$GATE" stamp-fail --root "$REPO2"
+  out=$(bash "$GATE" "$c" --root "$REPO2" 2>&1); rc=$?
+  check "$c writes nothing" "1 false" "$rc $(fresh "$REPO2")"
+  check_contains "$c names validate" "validate --root" "$out"
+done
+rm -f "$REPO2/.factory/checks.json"
 
 # Clean validation run
-bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO2" >/dev/null
-check "stamp-clean succeeds when tree unchanged" "0" "$?"
-
+stamp "$REPO2"
 check "a clean stamp is fresh" "true" "$(fresh "$REPO2")"
 
 # 6. Any edit invalidates the stamp at once, with no PostToolUse hook
@@ -169,8 +226,7 @@ git -C "$REPO2" add a.txt && git -C "$REPO2" commit -q -m "format"
 check "new commit invalidates previous tree-hash stamp" "false" "$(fresh "$REPO2")"
 
 # 7. Branch switch invalidates stamp!
-bash "$GATE" stamp-begin --root "$REPO2" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO2" >/dev/null
+stamp "$REPO2"
 git -C "$REPO2" checkout -q -b feat/other
 check "branch switch invalidates stamp" "false" "$(fresh "$REPO2")"
 git -C "$REPO2" checkout -q feat/std
@@ -178,8 +234,7 @@ git -C "$REPO2" checkout -q feat/std
 # 9. A stamp belongs to its own worktree, also with spaces in the path
 bash "$GATE" init --root "$WT" --task "Worktree task" --stakes standard --tier 2 >/dev/null
 check "another worktree's stamp does not count" "true false" "$(fresh "$REPO2") $(fresh "$WT")"
-bash "$GATE" stamp-begin --root "$WT" >/dev/null
-bash "$GATE" stamp-clean --root "$WT" >/dev/null
+stamp "$WT"
 check "a worktree with a space in its path has its own stamp" "true" "$(fresh "$WT")"
 
 # 11. SessionStart: silent on repos without .factory/, compact on active work order, SUPPRESSED for Orca workers!
@@ -269,23 +324,20 @@ printf '{"auto_ship":false}\n' > "$REPO3/.agents/factory.json"
 git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "disable auto_ship"
 bash "$GATE" clean --root "$REPO3"
 bash "$GATE" init --root "$REPO3" --task "Std auto_ship check" --stakes standard --tier 2 >/dev/null
-bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+stamp "$REPO3"
 check "auto_ship:false in the repository forces the ask on a standard merge" "ask force_ask 2" \
   "$(hooks "$REPO3" "\"$GATE\" merge --root \"$REPO3\"")"
 printf '{"auto_ship":true,"auto_ship_max_stakes":"low"}\n' > "$REPO3/.agents/factory.json"
 git -C "$REPO3" add .agents/factory.json && git -C "$REPO3" commit -q -m "cap auto_ship to low"
-bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+stamp "$REPO3"
 check "auto_ship_max_stakes:low in the repository forces the ask on a standard merge" "ask force_ask 2" \
   "$(hooks "$REPO3" "\"$GATE\" merge --root \"$REPO3\"")"
 git -C "$REPO3" rm -q .agents/factory.json && git -C "$REPO3" commit -q -m "cleanup config"
 
-# 14e. stamp-begin retires prior clean stamp so failed rerun cannot stay fresh
-bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
-bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
-check "stamp-begin retires prior clean stamp immediately" "false" \
+# 14e. A failed rerun retires the prior clean stamp
+stamp "$REPO3"
+bash "$GATE" validate --root "$REPO3" --check false >/dev/null 2>&1
+check "a failed validate retires the prior clean stamp" "false" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO3" --json | jq -r '.stamp_fresh')"
 bash "$GATE" stamp-fail --root "$REPO3" >/dev/null
 check "stamp-fail leaves stamp_fresh false" "false" \
@@ -299,8 +351,7 @@ check "standalone record-review exits 0 with no work order" "0" "$?"
 # 14g. detached HEAD validation succeeds cleanly
 DET_SHA=$(git -C "$REPO3" rev-parse HEAD)
 git -C "$REPO3" checkout -q "$DET_SHA"
-bash "$GATE" stamp-begin --root "$REPO3" >/dev/null
-bash "$GATE" stamp-clean --root "$REPO3" >/dev/null
+stamp "$REPO3"
 check "detached HEAD validation stamp_fresh is true" "true" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO3" --json | jq -r '.stamp_fresh')"
 git -C "$REPO3" checkout -q feat/qa
@@ -397,8 +448,7 @@ check "full mode status reports auto_ship_allowed true" "true" \
   "$(FACTORY_TEST_OFFLINE=1 bash "$GATE" status --root "$REPO4" --json | jq -r '.auto_ship_allowed')"
 
 # 17. One-line confirmations and terminal state (#19)
-check_contains "stamp-begin prints confirmation" "stamp-begin:" "$(bash "$GATE" stamp-begin --root "$REPO4" 2>/dev/null)"
-check_contains "stamp-clean prints confirmation" "stamp-clean:" "$(bash "$GATE" stamp-clean --root "$REPO4" 2>/dev/null)"
+check_contains "validate prints confirmation" "validate: all 1 checks passed" "$(bash "$GATE" validate --root "$REPO4" --check true 2>/dev/null)"
 check_contains "record-review prints confirmation" "record-review:" \
   "$(bash "$GATE" record-review --root "$REPO4" --target impl --inline --provider codex --verdict clean --blockers 0)"
 bash "$GATE" advance --root "$REPO4" --step pack >/dev/null
@@ -573,7 +623,7 @@ git -C "$REPO6" push -q origin main
 git -C "$REPO6" checkout -q -b feat/push
 echo "2" >> "$REPO6/x.txt" && git -C "$REPO6" commit -qam "change"
 ST6="$REPO6/.factory/state.json"
-stamp6() { bash "$GATE" stamp-begin --root "$REPO6" >/dev/null && bash "$GATE" stamp-clean --root "$REPO6" >/dev/null; }
+stamp6() { stamp "$REPO6"; }
 review6() { bash "$GATE" record-review --root "$REPO6" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
 push6() { bash "$GATE" push --root "$REPO6" 2>&1; }
 remote6() { git -C "$ORIGIN6" rev-parse --verify -q refs/heads/feat/push || echo none; }
@@ -896,7 +946,7 @@ open_pr7() { printf '{"number":%s,"url":"https://github.com/o/r/pull/%s","state"
 gh7_log() { cat "$GH7/log" 2>/dev/null || echo none; }
 pr7() { HOME="$GH7/home" PATH="$GH7/bin:$PATH" bash "$GATE" pr --root "$REPO7" "$@" 2>&1; }
 init7() { bash "$GATE" clean --root "$REPO7"; bash "$GATE" init --root "$REPO7" --task "PR" --base main --tier 2 "$@" >/dev/null; }
-stamp7() { bash "$GATE" stamp-begin --root "$REPO7" >/dev/null && bash "$GATE" stamp-clean --root "$REPO7" >/dev/null; }
+stamp7() { stamp "$REPO7"; }
 review7() { bash "$GATE" record-review --root "$REPO7" --target impl --inline --provider codex --blockers 0 --verdict "$1" >/dev/null 2>&1; }
 ready7() { stamp7; review7 clean; bash "$GATE" push --root "$REPO7" >/dev/null 2>&1; }
 # Runs pr, expecting a refusal whose Next: contains $2 and that writes nothing to GitHub.
@@ -1157,7 +1207,7 @@ order9() {
   gh7_reset
   bash "$GATE" clean --root "$REPO9"
   bash "$GATE" init --root "$REPO9" --task "Merge" --base main --tier 2 --stakes standard "$@" >/dev/null
-  bash "$GATE" stamp-begin --root "$REPO9" >/dev/null && bash "$GATE" stamp-clean --root "$REPO9" >/dev/null
+  stamp "$REPO9"
   review9 clean
   pr9; repo9
   echo '[{"name":"test","bucket":"pass"},{"name":"docs","bucket":"skipping"}]' > "$GH7/checks"
@@ -1470,7 +1520,7 @@ echo '{"auto_ship_max_stakes":"low"}' > "$GH7/home/.agents/factory.json"
 asks9 "stakes above the auto_ship cap" "\"$GATE\" merge --root \"$AUTO9\""
 echo '{"auto_ship":false' > "$GH7/home/.agents/factory.json"
 asks9 "an unreadable config" "\"$GATE\" merge --root \"$AUTO9\""
-bash "$GATE" stamp-begin --root "$AUTO9" >/dev/null && bash "$GATE" stamp-clean --root "$AUTO9" >/dev/null
+stamp "$AUTO9"
 denied9 "an unreadable config" "$AUTO9" "gh pr merge 5"
 check_contains "the denial on an unreadable config names the gate's merge, which asks" "Next: run '$GATE' merge --root" \
   "$(claude_pre "$AUTO9" "gh pr merge 5" 2>&1)"
@@ -1512,8 +1562,8 @@ check_contains "the stale-stamp denial says why" "Factory: this command holds a 
 check_contains "the stale-stamp denial names both steps" "Next: run validation (procedures/08-validate.md), then run $RAW9_MERGE, which merges only this work order's pull request. " "$out"
 check_contains "the stale-stamp denial names the way out when the gate cannot merge it" "$BY_HAND9" "$out"
 check_not_contains "a denial never leaks the bypass env var" "FACTORY_SKIP_GATE" "$out"
-bash "$GATE" stamp-begin --root "$RAW9" >/dev/null && bash "$GATE" stamp-clean --root "$RAW9" >/dev/null
-bash "$GATE" stamp-begin --root "$HIGH9" >/dev/null && bash "$GATE" stamp-clean --root "$HIGH9" >/dev/null
+stamp "$RAW9"
+stamp "$HIGH9"
 
 denied9 "an order that may auto-ship" "$RAW9" "gh pr merge 5 --squash"
 mkdir "$RAW9/sub"
